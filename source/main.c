@@ -5287,6 +5287,13 @@ static void roms_scan(void)
 }
 
 /* Lee la ROM g_roms[idx] y la deja como la activa (g_rom/g_romcrc). 1 = bien */
+static uint32_t neogeo_zip_size(void)      /* v0.1.2 diagnostico: tamano de roms/neogeo.zip (0 = no esta); distinto entre consolas = BIOS distinta */
+{
+    char p[420]; struct stat st;
+    snprintf(p, sizeof p, "%s/roms/neogeo.zip", g_dir);
+    return stat(p, &st) == 0 ? (uint32_t)st.st_size : 0;
+}
+
 static int rom_load(int idx)
 {
     char path[420];
@@ -6325,7 +6332,8 @@ static int handshake_host(int *outD)
         memset(&m, 0, sizeof m); m.type = M_REJECT; m.v1 = 2; net_send(&m);
         g_err = "ROM DISTINTA A LA DEL AMIGO"; return 0;
     }
-    memset(&m, 0, sizeof m); m.type = M_HELLO; m.frame = PROTO_VER; m.v1 = g_romcrc;
+    logf_("neogeo.zip: amigo=%u mio=%u bytes %s", (unsigned)m.v2, (unsigned)neogeo_zip_size(), m.v2 == neogeo_zip_size() ? "(igual)" : "(DISTINTO)");
+    memset(&m, 0, sizeof m); m.type = M_HELLO; m.frame = PROTO_VER; m.v1 = g_romcrc; m.v2 = neogeo_zip_size();
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
 
     for (i = 0; i < 5; i++) {
@@ -6354,12 +6362,13 @@ static int handshake_client(int *outD)
     int r, D = 0, haveD = 0;
     uint32_t t0;
 
-    memset(&m, 0, sizeof m); m.type = M_HELLO; m.frame = PROTO_VER; m.v1 = g_romcrc;
+    memset(&m, 0, sizeof m); m.type = M_HELLO; m.frame = PROTO_VER; m.v1 = g_romcrc; m.v2 = neogeo_zip_size();
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
     r = net_recv(&m, 10000);
     if (r <= 0) { g_err = "EL HOST NO RESPONDIO"; return 0; }
     if (m.type == M_REJECT) { g_err = (m.v1 == 2) ? "ROM DISTINTA A LA DEL HOST" : "VERSIONES DISTINTAS DE ARCADE STATION"; return 0; }
     if (m.type != M_HELLO) { g_err = "RESPUESTA INVALIDA DEL HOST"; return 0; }
+    logf_("neogeo.zip: host=%u mio=%u bytes %s", (unsigned)m.v2, (unsigned)neogeo_zip_size(), m.v2 == neogeo_zip_size() ? "(igual)" : "(DISTINTO)");
 
     t0 = now_ms();
     while (now_ms() - t0 < 20000) {
@@ -7040,7 +7049,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
 #define COMPARE(f) do { uint32_t _f = (f); \
         if (mine_f[_f % RING] == _f && rem_f[_f % RING] == _f && \
             mine_c[_f % RING] && rem_c[_f % RING] && mine_c[_f % RING] != rem_c[_f % RING]) { \
-            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u", (unsigned)_f); } \
+            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); } \
             g_desyncs++; \
             mine_f[_f % RING] = NO_FRAME; } } while (0)
 
@@ -7187,6 +7196,12 @@ static int session_loop(int role, int D, uint32_t maxframes)
         mine_f[frame % RING] = frame;
         mine_c[frame % RING] = g_frame_crc;
         if (role >= 0) COMPARE(frame);
+        if (role >= 0 && frame % 120 == 0) {            /* v0.1.2 diagnostico: hash del ESTADO del nucleo (no del video) */
+            size_t sn = retro_serialize_size();
+            uint8_t *sb = sn ? (uint8_t *)malloc(sn) : NULL;
+            if (sb && retro_serialize(sb, sn)) logf_("estado hash frame %u = %08X (%u bytes)", (unsigned)frame, (unsigned)crc32_buf(sb, sn), (unsigned)sn);
+            free(sb);
+        }
         g_run_hash = fnv_u32(g_run_hash, g_frame_crc);
 
         if (skip_now) skip_wait();
@@ -7285,7 +7300,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
 #define COMPARE4(f) do { uint32_t _f = (f); \
         if (mine_f[_f % RING] == _f && rem_f[_f % RING] == _f && \
             mine_c[_f % RING] && rem_c[_f % RING] && mine_c[_f % RING] != rem_c[_f % RING]) { \
-            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u", (unsigned)_f); } \
+            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); } \
             g_desyncs++; \
             mine_f[_f % RING] = NO_FRAME; } } while (0)
 
@@ -11421,8 +11436,9 @@ static int ui_rom_select(int pick_only)
                 char rp[420];
                 snprintf(rp, sizeof rp, "%s/roms/%s", g_dir, g_roms[sel].name);
                 if (read_whole_file(rp, &b, &bs)) {
-                    g_pick_crc = crc32_buf(b, bs); g_pick_size = (uint32_t)bs;
+                    g_pick_size = (uint32_t)bs;
                     snprintf(g_pick_name, sizeof g_pick_name, "%s", g_roms[sel].name);
+                    g_pick_crc = crc32_buf((const uint8_t *)g_roms[sel].name, strlen(g_roms[sel].name)) ^ g_pick_size;   /* igual que rom_load */
                     free(b);
                     return 1;
                 }
