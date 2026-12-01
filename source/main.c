@@ -5327,6 +5327,16 @@ static void core_boot(void)
     retro_init();
 }
 
+static void mem_probe(const char *tag)   /* v0.1.2 diagnostico: mayor bloque seguido que cabe en el heap (para saber si cargar otro juego se queda sin memoria) */
+{
+    static const unsigned mb[] = { 192, 160, 128, 112, 96, 80, 64, 48, 32, 16, 8 };
+    unsigned k;
+    for (k = 0; k < sizeof mb / sizeof mb[0]; k++) {
+        void *t = malloc((size_t)mb[k] << 20);
+        if (t) { free(t); logf_("memoria %s: caben %u MB seguidos", tag, mb[k]); return; }
+    }
+    logf_("memoria %s: NO caben ni 8 MB seguidos", tag);
+}
 static int g_core_dirty;                  /* 1 = ya se cargo un juego: antes de otro hay que reiniciar el nucleo (retro_deinit + retro_init) */
 static int g_mode4;                       /* Arcade Station: multijugador online: 0 = 2vs2, 1 = 2vs1 (host 2 mandos, amigo 1), 2 = 1vs2 (host 1, amigo 2) */
 static int g_nplayers = 2;                /* Arcade Station: jugadores del juego cargado (2 por defecto, maximo 4) */
@@ -5336,11 +5346,13 @@ static int core_load(void)
     int p;
     if (g_core_loaded) return 1;
     if (g_core_dirty) {   /* FBA 2012: retro_unload_game NO libera el juego anterior; cargar otro encima colgaba la PS3 */
+        mem_probe("antes de cerrar el nucleo");
         logf_("nucleo: reiniciando (deinit + init) antes de otro juego");
         retro_deinit();
         retro_init();
         g_core_dirty = 0;
     }
+    mem_probe("antes de cargar el juego");
     g_core_dirty = 1;
     memset(&gi, 0, sizeof gi);
     gi.path = g_cfg.rom;                      /* FBNeo abre el .zip por ruta (need_fullpath): sin datos en memoria */
@@ -5371,7 +5383,8 @@ static int core_load4(void)
 {
     struct retro_game_info gi;
     if (g_core_loaded) return 1;
-    if (g_core_dirty) { logf_("nucleo: reiniciando (deinit + init) antes de otro juego"); retro_deinit(); retro_init(); g_core_dirty = 0; }
+    if (g_core_dirty) { mem_probe("antes de cerrar el nucleo"); logf_("nucleo: reiniciando (deinit + init) antes de otro juego"); retro_deinit(); retro_init(); g_core_dirty = 0; }
+    mem_probe("antes de cargar el juego");
     g_core_dirty = 1;
     memset(&gi, 0, sizeof gi);
     gi.path = g_cfg.rom;
@@ -6469,7 +6482,7 @@ static int handshake_client4(int *outD)
 static uint32_t g_run_hash, g_frames_done;
 static uint32_t g_maxframes;              /* 0 = sin limite (solo la version de pruebas lo usa) */
 static int      g_desyncs;
-static uint32_t g_first_desync;
+static uint32_t g_first_desync, g_last_desync;
 
 /* v1.9.10: al cerrar el menu R3 los botones que seguian apretados (por ejemplo la X de "SI, cargar") NO llegan al juego hasta que se
  * suelten: antes el juego los veia apretados en el primer cuadro (en la seleccion de personaje se elegia solo). Las flechas no se
@@ -6818,16 +6831,10 @@ static int rom_find_crc(uint32_t crc, uint32_t size, char *name_out)
     int i;
     roms_scan();
     for (i = 0; i < g_nroms; i++) {
-        uint8_t *b = NULL;
-        size_t bs = 0;
-        char rp[420];
         uint32_t c;
         if (g_roms[i].size != size) continue;
-        snprintf(rp, sizeof rp, "%s/roms/%s", g_dir, g_roms[i].name);
-        if (!read_whole_file(rp, &b, &bs)) continue;
-        c = crc32_buf(b, bs);
-        free(b);
-        if (c == crc && bs == size) { snprintf(name_out, ROM_NAMELEN, "%s", g_roms[i].name); return 1; }
+        c = crc32_buf((const uint8_t *)g_roms[i].name, strlen(g_roms[i].name)) ^ size;   /* mismo criterio que rom_load: nombre + tamano */
+        if (c == crc) { snprintf(name_out, ROM_NAMELEN, "%s", g_roms[i].name); return 1; }
     }
     return 0;
 }
@@ -7041,6 +7048,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
     g_stage = role == 0 ? "juego-host" : role == 1 ? "juego-cliente" : "juego-local";
     stage0 = g_stage;
     g_ingame = 1;                           /* v1.9.3: desde aqui la imagen usa la pantalla elegida en OPCIONES */
+    if (role >= 0) srand(0x5EEDu);          /* v0.1.2: algunos juegos usan rand(): misma semilla en las dos consolas */
     g_need_crc = (role != -1);              /* solo en SOLO no se compara nada con otra consola: se ahorra el hash de cada cuadro */
     memset(&g_gsw, 0, sizeof g_gsw); g_gsw.go = NO_FRAME; g_sw_pending = 0;      /* v1.9.2: cambio de juego */
     g_ka_on = role >= 0; g_ka_last = now_ms();
@@ -7049,8 +7057,9 @@ static int session_loop(int role, int D, uint32_t maxframes)
 #define COMPARE(f) do { uint32_t _f = (f); \
         if (mine_f[_f % RING] == _f && rem_f[_f % RING] == _f && \
             mine_c[_f % RING] && rem_c[_f % RING] && mine_c[_f % RING] != rem_c[_f % RING]) { \
-            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); } \
-            g_desyncs++; \
+            if (!g_desyncs) g_first_desync = _f; \
+            if (g_desyncs < 20) logf_("DESYNC #%d en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", g_desyncs + 1, (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); \
+            g_last_desync = _f; g_desyncs++; \
             mine_f[_f % RING] = NO_FRAME; } } while (0)
 
     (void)exit_pressed(1, 0);               /* ignora un R2 que siga apretado desde antes */
@@ -7196,19 +7205,13 @@ static int session_loop(int role, int D, uint32_t maxframes)
         mine_f[frame % RING] = frame;
         mine_c[frame % RING] = g_frame_crc;
         if (role >= 0) COMPARE(frame);
-        if (role >= 0 && frame % 120 == 0) {            /* v0.1.2 diagnostico: hash del ESTADO del nucleo (no del video) */
-            size_t sn = retro_serialize_size();
-            uint8_t *sb = sn ? (uint8_t *)malloc(sn) : NULL;
-            if (sb && retro_serialize(sb, sn)) logf_("estado hash frame %u = %08X (%u bytes)", (unsigned)frame, (unsigned)crc32_buf(sb, sn), (unsigned)sn);
-            free(sb);
-        }
         g_run_hash = fnv_u32(g_run_hash, g_frame_crc);
 
         if (skip_now) skip_wait();
         else {
         g_skip_run = 0;
         if (role >= 0 && netinfo_show(frame)) {
-            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC EN FRAME %u", (unsigned)g_first_desync);
+            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
             else if (g_netinfo == 1) snprintf(ov, sizeof ov, "P%d DELAY %d (%dMS) FPS %u TRABAS %u", role + 1, D, D * 17, (unsigned)g_ni_fps, (unsigned)g_ni_st);
             else snprintf(ov, sizeof ov, "ARCADE  P%d  DELAY %d", role + 1, D);
             ui_text(2, 2, ov, 1, g_desyncs ? 0xFFFF4040 : 0xFFFFFFFF);
@@ -7224,6 +7227,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
     }
 out:
     core_skip_draw(0); g_fs_prev = 0; g_debt = 0; g_skip_run = 0;
+    logf_("partida online terminada: %u cuadros, desyncs=%d (primero en %d, ultimo en %d)", (unsigned)g_frames_done, g_desyncs, g_first_desync == NO_FRAME ? -1 : (int)g_first_desync, g_desyncs ? (int)g_last_desync : -1);
     g_ingame = 0;                           /* v1.9.3: al salir de la partida, los menus vuelven a MENU_SCREEN */
     g_need_crc = 1;
     g_ka_on = 0;
@@ -7292,6 +7296,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
     g_stage = role == 0 ? "juego4-host" : role == 1 ? "juego4-cliente" : "juego4-ref";
     stage0 = g_stage;
     g_ingame = 1;                           /* v1.9.3: desde aqui la imagen usa la pantalla elegida en OPCIONES */
+    if (role >= 0) srand(0x5EEDu);          /* v0.1.2: algunos juegos usan rand(): misma semilla en las dos consolas */
     g_need_crc = (role != -1);              /* solo en SOLO no se compara nada con otra consola: se ahorra el hash de cada cuadro */
     memset(&g_gsw, 0, sizeof g_gsw); g_gsw.go = NO_FRAME; g_sw_pending = 0;      /* v1.9.2: cambio de juego */
     g_ka_on = role >= 0; g_ka_last = now_ms();
@@ -7300,8 +7305,9 @@ static int session_loop4(int role, int D, uint32_t maxframes)
 #define COMPARE4(f) do { uint32_t _f = (f); \
         if (mine_f[_f % RING] == _f && rem_f[_f % RING] == _f && \
             mine_c[_f % RING] && rem_c[_f % RING] && mine_c[_f % RING] != rem_c[_f % RING]) { \
-            if (!g_desyncs) { g_first_desync = _f; logf_("DESYNC en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); } \
-            g_desyncs++; \
+            if (!g_desyncs) g_first_desync = _f; \
+            if (g_desyncs < 20) logf_("DESYNC #%d en frame %u (video mio %08X, amigo %08X; saltos de dibujo=%u noskip=%d)", g_desyncs + 1, (unsigned)_f, (unsigned)mine_c[_f % RING], (unsigned)rem_c[_f % RING], (unsigned)g_skipped, g_noskip); \
+            g_last_desync = _f; g_desyncs++; \
             mine_f[_f % RING] = NO_FRAME; } } while (0)
 
     (void)exit_pressed(1, 0);               /* ignora un R2 que siga apretado desde antes */
@@ -7449,7 +7455,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
         else {
         g_skip_run = 0;
         if (role >= 0 && netinfo_show(frame)) {
-            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC EN FRAME %u", (unsigned)g_first_desync);
+            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
             else if (g_netinfo == 1) snprintf(ov, sizeof ov, "4J %s DELAY %d (%dMS) FPS %u TRABAS %u", role == 0 ? "P1+P2" : "P3+P4", D, D * 17, (unsigned)g_ni_fps, (unsigned)g_ni_st);
             else snprintf(ov, sizeof ov, "ARCADE 4J  %s  DELAY %d", role == 0 ? "P1+P2" : "P3+P4", D);
             ui_text(2, 2, ov, 1, g_desyncs ? 0xFFFF4040 : 0xFFFFFFFF);
@@ -7464,6 +7470,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
     }
 out:
     core_skip_draw(0); g_fs_prev = 0; g_debt = 0; g_skip_run = 0;
+    logf_("partida online terminada: %u cuadros, desyncs=%d (primero en %d, ultimo en %d)", (unsigned)g_frames_done, g_desyncs, g_first_desync == NO_FRAME ? -1 : (int)g_first_desync, g_desyncs ? (int)g_last_desync : -1);
     g_ingame = 0;                           /* v1.9.3: al salir de la partida, los menus vuelven a MENU_SCREEN */
     g_need_crc = 1;
     g_ka_on = 0;
