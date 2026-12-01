@@ -135,6 +135,18 @@ jobs:
             perl -0pi -e 's/(\tSCAN_VAR\(nPsndZBank\);\n)/$1\t\/* parche ArcadeStation banco *\/ if (nAction & ACB_WRITE) { ZetOpen(0); PsndZBankMap(); ZetClose(); }\n/' src/burn/drv/capcom/ps_z.cpp
           fi
           grep -q "parche ArcadeStation banco" src/burn/drv/capcom/ps_z.cpp || { echo "::error::No se pudo aplicar el parche del banco Z80"; exit 1; }
+          # 7) ONLINE en Neo Geo: el reloj del juego (uPD4990A) se ponia con la hora real de cada consola, asi que las dos arrancaban distintas
+          #    (se veia como desync desde el cuadro ~40). Se fija una fecha y hora fijas, iguales en las dos consolas.
+          if ! grep -q "parche ArcadeStation reloj" src/burn/drv/neogeo/neo_upd4990a.cpp; then
+            perl -0pi -e 's/\ttime_t nLocalTime = time\(NULL\);\n\ttm\* tmLocalTime = localtime\(&nLocalTime\);\n/\t\/* parche ArcadeStation reloj *\/ static tm tmFixed = { 0, 0, 12, 1, 0, 100, 6, 0, 0 };\n\ttm* tmLocalTime = &tmFixed;\n/' src/burn/drv/neogeo/neo_upd4990a.cpp
+          fi
+          grep -q "parche ArcadeStation reloj" src/burn/drv/neogeo/neo_upd4990a.cpp || { echo "::error::No se pudo aplicar el parche del reloj Neo Geo"; exit 1; }
+          # 8) GUARDAR/CARGAR ESTADO despues de cambiar de juego: el nucleo guarda el tamano del estado en una variable estatica que NUNCA se
+          #    reinicia, asi que con el segundo juego devolvia el tamano del primero y retro_serialize escribia de mas (se colgaba la consola).
+          if ! grep -q "parche ArcadeStation estado" src/burner/libretro/libretro.cpp; then
+            perl -0pi -e 's/(bool retro_load_game\(const struct retro_game_info \*info\)\n\{\n)/$1   \/* parche ArcadeStation estado *\/ state_size = 0;\n/; s/(void retro_unload_game\(void\)\n\{\n)/$1   \/* parche ArcadeStation estado *\/ state_size = 0;\n/' src/burner/libretro/libretro.cpp
+          fi
+          test "$(grep -c "parche ArcadeStation estado" src/burner/libretro/libretro.cpp)" = "2" || { echo "::error::No se pudo aplicar el parche del tamano de estado"; exit 1; }
 
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
