@@ -5327,6 +5327,8 @@ static void core_boot(void)
     retro_init();
 }
 
+extern int arcade_no_nv;                 /* v0.1.2: definido en el nucleo (parche build.yml 9): 1 = no cargar ni guardar el .fs de datos NV (EEPROM/memoria de bateria) */
+
 static void mem_probe(const char *tag)   /* v0.1.2 diagnostico: mayor bloque seguido que cabe en el heap (para saber si cargar otro juego se queda sin memoria) */
 {
     static const unsigned mb[] = { 192, 160, 128, 112, 96, 80, 64, 48, 32, 16, 8 };
@@ -12343,6 +12345,7 @@ static void net_close(void)
 static int run_online(int is_host, int D)
 {
     int ok;
+    arcade_no_nv = 1;                       /* online: las dos consolas deben arrancar con la EEPROM/memoria por defecto, no con la que cada una tenia guardada */
     for (;;) {
         if (!core_load()) { net_close(); return 0; }
         ok = session_loop(is_host ? 0 : 1, D, g_maxframes);
@@ -12494,6 +12497,7 @@ static int run_online4(int is_host, int D)
 {
     int ok;
     g_four = 1;
+    arcade_no_nv = 1;
     for (;;) {
         if (!core_load()) { g_four = 0; net_close(); return 0; }
         ok = session_loop4(is_host ? 0 : 1, D, g_maxframes);
@@ -12641,6 +12645,7 @@ static int run_client4(void)
 
 static int run_solo(void)
 {
+    arcade_no_nv = 0;                       /* solo: se conserva la EEPROM/puntajes guardados */
     if (!core_load()) return 0;
     sram_begin();                         /* v1.9: carga el guardado de bateria (si el juego lo usa) */
     session_loop(-1, 0, g_maxframes);
@@ -12674,7 +12679,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.1 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.2 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
