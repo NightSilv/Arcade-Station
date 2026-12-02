@@ -147,6 +147,13 @@ jobs:
             perl -0pi -e 's/(bool retro_load_game\(const struct retro_game_info \*info\)\n\{\n)/$1   \/* parche ArcadeStation estado *\/ state_size = 0;\n/; s/(void retro_unload_game\(void\)\n\{\n)/$1   \/* parche ArcadeStation estado *\/ state_size = 0;\n/' src/burner/libretro/libretro.cpp
           fi
           test "$(grep -c "parche ArcadeStation estado" src/burner/libretro/libretro.cpp)" = "2" || { echo "::error::No se pudo aplicar el parche del tamano de estado"; exit 1; }
+          # 9) ONLINE con CPS2/Neo Geo: al abrir un juego el nucleo carga un archivo <juego>.fs con la EEPROM / memoria de bateria que guardo
+          #    la ultima vez en ESA consola. Cada consola tenia el suyo, asi que arrancaban con datos distintos (X-Men vs Street Fighter: desync
+          #    permanente desde el cuadro ~100). Ahora main.c pone arcade_no_nv=1 en online y el nucleo no lo carga ni lo guarda.
+          if ! grep -q "parche ArcadeStation nv" src/burner/libretro/libretro.cpp; then
+            perl -0pi -e 's/\nvoid retro_deinit\(\)\n/\nextern "C" { int arcade_no_nv = 0; }\nstatic int arcade_nv_skip = 0;\nvoid retro_deinit()\n/; s/      BurnStateSave\(output, 0\);/      if (!arcade_nv_skip) BurnStateSave(output, 0);   \/* parche ArcadeStation nv *\//; s/   BurnStateLoad\(input, 0, NULL\);/   arcade_nv_skip = arcade_no_nv;   \/* parche ArcadeStation nv *\/\n   if (!arcade_nv_skip) BurnStateLoad(input, 0, NULL);/' src/burner/libretro/libretro.cpp
+          fi
+          test "$(grep -c "parche ArcadeStation nv" src/burner/libretro/libretro.cpp)" = "2" || { echo "::error::No se pudo aplicar el parche de datos NV"; exit 1; }
 
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
