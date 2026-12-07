@@ -70,7 +70,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
  * Una v1.9.3 y una v1.9.4 se rechazan en el saludo en vez de desincronizarse. */
 /* v1.9.6: captura de pantalla con L2 (local, no toca la red): el protocolo NO cambia, 1vs1 = 7 y modo de 4 = 8 como en la v1.9.5. */
 /* Katari v0.1: protocolo propio, distinto del de NesNet (7/8): un Katari y un NesNet se rechazan en el saludo. */
-#define PROTO_VER      41
+#define PROTO_VER      43          /* v0.1.3: el hash del cuadro cambio (mas rapido); 41/42 = v0.1.2 */
 #define DEFAULT_PORT   7780        /* NesNet 7777, SilverSky 7778, Katari 7779, Arcade Station 7780 */
 #define SCR_W          320        /* Arcade Station: lienzo 320x240 (x3 = 960x720, 4:3 a 720p) */
 #define SCR_H          240
@@ -89,7 +89,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 
 /* v1.8: el modo de 4 jugadores es una COPIA aparte del 1vs1 y habla otro protocolo, asi un host de 1vs1
  * nunca acepta a alguien del modo de 4 (ni al reves). Desde la v1.9.2: 1vs1 = 5, modo de 4 = 6. */
-#define PROTO_VER4     42
+#define PROTO_VER4     44
 
 /* FCEUmm define su "GAMEPAD" como subclase 1 del mando (RETRO_DEVICE_GAMEPAD en su libretro.c) */
 #define NES_DEV_GAMEPAD RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1)
@@ -199,6 +199,7 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
 #endif
 }
+static uint64_t g_tm_hash;                   /* v0.1.3: tiempo del hash dentro de video_cb */
 static uint64_t g_tm_run, g_tm_scale, g_tm_draw, g_tm_pres;   /* retro_run entero, video_cb, dibujo a pantalla, present entero */
 
 static void logf_(const char *fmt, ...)
@@ -233,6 +234,25 @@ static uint32_t fnv_u32(uint32_t h, uint32_t v)
     return h;
 }
 
+/* v0.1.3: hash del lienzo (n multiplo de 4). El FNV byte a byte de antes hacia 4 multiplicaciones encadenadas por pixel (~3,5 ms por
+ * cuadro en la PS3, medido en los logs: 6,5 ms de escalado en linea contra 2,9 ms en solo). Ahora son 4 acumuladores independientes
+ * por palabra de 32 bits: (h ^ v) * primo es biyectivo, asi que cualquier pixel distinto cambia el hash. Igual en las dos consolas. */
+static uint32_t frame_hash(const uint32_t *p, size_t n)
+{
+    uint32_t h0 = 2166136261u, h1 = 2166136261u ^ 0x9E3779B9u, h2 = 2166136261u ^ 0x85EBCA6Bu, h3 = 2166136261u ^ 0xC2B2AE35u;
+    size_t i;
+    for (i = 0; i + 4 <= n; i += 4) {
+        h0 = (h0 ^ p[i])     * 16777619u;
+        h1 = (h1 ^ p[i + 1]) * 16777619u;
+        h2 = (h2 ^ p[i + 2]) * 16777619u;
+        h3 = (h3 ^ p[i + 3]) * 16777619u;
+    }
+    h0 = (h0 ^ (h1 >> 15) ^ (h1 << 17)) * 16777619u;
+    h0 = (h0 ^ (h2 >> 11) ^ (h2 << 21)) * 16777619u;
+    h0 = (h0 ^ (h3 >> 7)  ^ (h3 << 25)) * 16777619u;
+    return h0;
+}
+
 static void pump(void);   /* atiende al sistema (boton PS, etc.) */
 
 /* Latido: cada ~2 s escribe en nesnet.log en que fase esta el programa. Si la consola se
@@ -263,10 +283,10 @@ static void heartbeat(void)
         if (g_skipped) { logf_("saltos de dibujo (automatico): %u en total", (unsigned)g_skipped); }
         logf_("latido %u fase=%s", (unsigned)g_hb, g_stage);
         if (g_tm_run || g_tm_pres)
-            logf_("tiempos por cuadro (us): nucleo=%u escalado=%u dibujo=%u present_total=%u",
-                  (unsigned)((g_tm_run - g_tm_scale) / 120u), (unsigned)(g_tm_scale / 120u),
+            logf_("tiempos por cuadro (us): nucleo=%u escalado=%u (hash=%u) dibujo=%u present_total=%u",
+                  (unsigned)((g_tm_run - g_tm_scale) / 120u), (unsigned)(g_tm_scale / 120u), (unsigned)(g_tm_hash / 120u),
                   (unsigned)(g_tm_draw / 120u), (unsigned)(g_tm_pres / 120u));
-        g_tm_run = g_tm_scale = g_tm_draw = g_tm_pres = 0;
+        g_tm_run = g_tm_scale = g_tm_draw = g_tm_pres = g_tm_hash = 0;
     }
 }
 
@@ -5163,9 +5183,9 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
         }
     }
     if (g_need_crc) {
-        uint32_t hsh = 2166136261u;
-        for (y = 0; y < SCR_W * SCR_H; y++) hsh = fnv_u32(hsh, g_fb[y]);
-        g_frame_crc = hsh;
+        uint64_t th = now_us();
+        g_frame_crc = frame_hash(g_fb, (size_t)SCR_W * SCR_H);
+        g_tm_hash += now_us() - th;
     } else g_frame_crc = 0;
     g_tm_scale += now_us() - tm0;
 }
@@ -12679,7 +12699,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.2 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.3 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
