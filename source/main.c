@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -277,11 +278,13 @@ static int      g_noskip;       /* 1 si existe USRDIR/noskip.txt: apaga el salto
 #define SKIP_ON_US   6000
 #define SKIP_MAXRUN  3
 
+static uint32_t g_ni_di, g_hb_gfps, g_hb_ifps;   /* contador de FPS: cuadros del juego y cuadros dibujados por segundo (se escriben en el log) */
 static void heartbeat(void)
 {
     if (++g_hb % 120 == 0) {
         if (g_skipped) { logf_("saltos de dibujo (automatico): %u en total", (unsigned)g_skipped); }
         logf_("latido %u fase=%s", (unsigned)g_hb, g_stage);
+        if (g_hb_gfps) logf_("contador FPS: juego=%u imagen(dibujados)=%u por segundo", (unsigned)g_hb_gfps, (unsigned)g_hb_ifps);
         if (g_tm_run || g_tm_pres)
             logf_("tiempos por cuadro (us): nucleo=%u escalado=%u (hash=%u) dibujo=%u present_total=%u",
                   (unsigned)((g_tm_run - g_tm_scale) / 120u), (unsigned)(g_tm_scale / 120u), (unsigned)(g_tm_hash / 120u),
@@ -4612,12 +4615,42 @@ static void hr_blit(uint32_t *base, int dw, int dh)
     }
 }
 
+/* Arcade Station: PERFILES POR JUEGO. Solo los juegos de esta tabla cambian algo; los demas usan lo de siempre.
+ * Undercover Cops (Irem M92): cada imagen dibujada cuesta ~20 ms (nucleo + escalado + 5 ms de copiar 960x720 a la pantalla), no cabe
+ * en un cuadro de 16,7 ms y el juego solo puede mostrar unas 18 imagenes por segundo (el juego va a 60 pero se ve a tirones).
+ * Con zoom x2 (640x480) el copiado baja a ~2,3 ms. Poner USRDIR/noperfil.txt para apagar los perfiles (comparar). */
+struct game_prof { const char *rom; int zoom; };
+static const struct game_prof g_profs[] = { { "uccops", 2 }, { "uccopsj", 2 }, { "uccopsu", 2 }, { "uccopsar", 2 } };
+static char g_prof_name[ROM_NAMELEN];
+static int  g_prof_zoom;
+static int eff_zoom(void)
+{
+    if (!(g_ingame || g_adjusting)) return g_zoom;
+    if (strcmp(g_prof_name, g_rom_name)) {
+        char base[ROM_NAMELEN], np[300];
+        FILE *nf;
+        size_t i, n;
+        snprintf(g_prof_name, sizeof g_prof_name, "%s", g_rom_name);
+        g_prof_zoom = 0;
+        snprintf(base, sizeof base, "%s", g_rom_name);
+        n = strlen(base);
+        if (n > 4 && !strcasecmp(base + n - 4, ".zip")) base[n - 4] = 0;
+        snprintf(np, sizeof np, "%s/noperfil.txt", g_dir); nf = fopen(np, "r");
+        if (nf) fclose(nf);
+        else for (i = 0; i < sizeof g_profs / sizeof g_profs[0]; i++)
+            if (!strcasecmp(base, g_profs[i].rom)) g_prof_zoom = g_profs[i].zoom;
+        logf_("perfil de juego: %s -> %s (zoom x%d)", g_rom_name, g_prof_zoom ? "SI" : "ninguno", g_prof_zoom && g_prof_zoom < g_zoom ? g_prof_zoom : g_zoom);
+    }
+    return (g_prof_zoom && g_prof_zoom < g_zoom) ? g_prof_zoom : g_zoom;
+}
+
 static void gpu_blit_canvas(void)
 {
     gcmTransferScale scale;
     gcmTransferSurface surface;
     int sel = g_texsel;
-    float zoom = (float)g_zoom;
+    int zz = eff_zoom();
+    float zoom = (float)zz;
 
     if (g_cfg.render) {
         /* Modo CPU: sin transferencia ni clear ni blend de la GPU; escribo directo en el buffer de pantalla */
@@ -4641,9 +4674,9 @@ static void gpu_blit_canvas(void)
         g_bars_mosaic = (g_dw == HR_W && g_dh == HR_H);      /* v1.9.9: barras con el mosaico (solo en 1280x720) */
         if (g_bars_mosaic) hr_init();
         if (g_img_size == 100 && g_img_dx == 0 && g_img_dy == 0)
-            canvas_blit_cpu((uint32_t *)g_cbuf[g_cur], (int)g_dw, (int)g_dh, smode, g_zoom, (const uint32_t *)g_fb, &cpu_frame[g_cur & 1]);
+            canvas_blit_cpu((uint32_t *)g_cbuf[g_cur], (int)g_dw, (int)g_dh, smode, zz, (const uint32_t *)g_fb, &cpu_frame[g_cur & 1]);
         else   /* v1.9.2: con el ajuste de imagen tocado */
-            canvas_blit_adj((uint32_t *)g_cbuf[g_cur], (int)g_dw, (int)g_dh, smode, g_zoom, (const uint32_t *)g_fb, &cpu_frame[g_cur & 1],
+            canvas_blit_adj((uint32_t *)g_cbuf[g_cur], (int)g_dw, (int)g_dh, smode, zz, (const uint32_t *)g_fb, &cpu_frame[g_cur & 1],
                             g_img_size, g_img_dx, g_img_dy);
         g_bars_mosaic = 0;
         return;
@@ -4683,10 +4716,10 @@ static void gpu_blit_canvas(void)
     scale.clipY = 0;
     scale.clipW = g_dw;
     scale.clipH = g_dh;
-    scale.outX  = (g_dw - SCR_W * g_zoom) / 2;
-    scale.outY  = (g_dh - SCR_H * g_zoom) / 2;
-    scale.outW  = SCR_W * g_zoom;
-    scale.outH  = SCR_H * g_zoom;
+    scale.outX  = (g_dw - SCR_W * zz) / 2;
+    scale.outY  = (g_dh - SCR_H * zz) / 2;
+    scale.outW  = SCR_W * zz;
+    scale.outH  = SCR_H * zz;
     scale.ratioX = rsxGetFixedSint32(1.f / zoom);
     scale.ratioY = rsxGetFixedSint32(1.f / zoom);
     scale.inX = rsxGetFixedUint16(0);
@@ -4853,7 +4886,7 @@ static int shot_pressed(int prime, uint32_t frame)
 static int hr_usable(void) { return g_cfg.render && !g_adjusting && g_dw >= 640 && g_dh >= 360; }
 
 /* medidas reales de la pantalla de la consola (para que la captura salga del mismo tamano que la imagen del juego) */
-static void shot_geometry(int *dw, int *dh, int *z) { *dw = (int)g_dw; *dh = (int)g_dh; *z = g_zoom; }
+static void shot_geometry(int *dw, int *dh, int *z) { *dw = (int)g_dw; *dh = (int)g_dh; *z = eff_zoom(); }
 
 /* descarta pulsaciones viejas del menu (memoriza lo que esta apretado ahora) */
 static void ui_prime(void) { (void)ui_edges(); }
@@ -6505,6 +6538,8 @@ static uint32_t g_run_hash, g_frames_done;
 static uint32_t g_maxframes;              /* 0 = sin limite (solo la version de pruebas lo usa) */
 static int      g_desyncs;
 static uint32_t g_first_desync, g_last_desync;
+#define DESYNC_SHOW_FR 300        /* el aviso rojo se ve ~5 s tras el ultimo desync y se apaga solo (el log guarda todo) */
+#define DESYNC_RECENT(f) (g_desyncs && (uint32_t)((f) - g_last_desync) < DESYNC_SHOW_FR)
 
 /* v1.9.10: al cerrar el menu R3 los botones que seguian apretados (por ejemplo la X de "SI, cargar") NO llegan al juego hasta que se
  * suelten: antes el juego los veia apretados en el primer cuadro (en la seleccion de personaje se elegia solo). Las flechas no se
@@ -6777,7 +6812,8 @@ static void netinfo_tick(void)
     g_ni_last = now;
     g_ni_n++;
     if (g_ni_t0 == 0 || now - g_ni_t0 >= 1000) {
-        if (g_ni_t0) { g_ni_fps = g_ni_n; g_ni_st = g_ni_stall; }
+        if (g_ni_t0) { g_ni_fps = g_ni_n; g_ni_st = g_ni_stall; g_hb_gfps = g_ni_n; g_hb_ifps = g_ni_di; }
+        g_ni_di = 0;
         g_ni_n = 0; g_ni_stall = 0; g_ni_t0 = now;
     }
 }
@@ -6788,7 +6824,7 @@ static void ui_fps(void)
 {
     char fp[16];
     int x0, x1, y0, y1, x, y;
-    if (g_ni_fps) snprintf(fp, sizeof fp, "FPS %u", (unsigned)g_ni_fps); else snprintf(fp, sizeof fp, "FPS --");
+    if (g_ni_fps) snprintf(fp, sizeof fp, "FPS %u IMG %u", (unsigned)g_ni_fps, (unsigned)g_hb_ifps); else snprintf(fp, sizeof fp, "FPS --");
     x0 = SCR_W - (int)strlen(fp) * 6 - 5; x1 = SCR_W; y0 = SCR_H - 13; y1 = SCR_H;        /* recuadro negro para que se lea sobre cualquier juego */
     for (y = y0; y < y1; y++) for (x = x0; x < x1; x++) g_fb[y * SCR_W + x] = 0xFF000000u;
     ui_text(SCR_W - (int)strlen(fp) * 6 - 3, SCR_H - 12, fp, 1, 0xFF80FF80);
@@ -6796,7 +6832,7 @@ static void ui_fps(void)
 
 static int netinfo_show(uint32_t frame)
 {
-    if (g_desyncs) return 1;                 /* el aviso rojo de desync siempre sale */
+    if (DESYNC_RECENT(frame)) return 1;      /* el aviso rojo de desync sale unos 5 s y se apaga solo */
     if (g_netinfo == 2) return 0;
     if (g_netinfo == 1) return 1;
     return frame < 300;                      /* por defecto: como siempre, los primeros ~5 s */
@@ -7233,16 +7269,16 @@ static int session_loop(int role, int D, uint32_t maxframes)
         else {
         g_skip_run = 0;
         if (role >= 0 && netinfo_show(frame)) {
-            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
+            if (DESYNC_RECENT(frame)) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
             else if (g_netinfo == 1) snprintf(ov, sizeof ov, "P%d DELAY %d (%dMS) FPS %u TRABAS %u", role + 1, D, D * 17, (unsigned)g_ni_fps, (unsigned)g_ni_st);
             else snprintf(ov, sizeof ov, "ARCADE  P%d  DELAY %d", role + 1, D);
-            ui_text(2, 2, ov, 1, g_desyncs ? 0xFFFF4040 : 0xFFFFFFFF);
+            ui_text(2, 2, ov, 1, DESYNC_RECENT(frame) ? 0xFFFF4040 : 0xFFFFFFFF);
         }
         if (g_toast_n > 0) { ui_text(4, 224, g_toast, 1, 0xFFFFFF40); g_toast_n--; }
         if (g_showfps && role != -2) ui_fps();                           /* v1.9.2: FPS en pantalla (SOLO y online) */
-        present();
+        present(); g_ni_di++;
         }
-        if ((role >= 0 && g_netinfo == 1) || (g_showfps && role != -2)) netinfo_tick();
+        if (role != -2) netinfo_tick();
         frame++;
         g_frames_done = frame;
         if (role == -1 && (frame % 300) == 0) sram_save(0);      /* v1.9: guardado de bateria cada ~5 s si cambio (solo SOLO) */
@@ -7477,16 +7513,16 @@ static int session_loop4(int role, int D, uint32_t maxframes)
         else {
         g_skip_run = 0;
         if (role >= 0 && netinfo_show(frame)) {
-            if (g_desyncs) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
+            if (DESYNC_RECENT(frame)) snprintf(ov, sizeof ov, "DESYNC x%d  ULTIMO FRAME %u", g_desyncs, (unsigned)g_last_desync);
             else if (g_netinfo == 1) snprintf(ov, sizeof ov, "4J %s DELAY %d (%dMS) FPS %u TRABAS %u", role == 0 ? "P1+P2" : "P3+P4", D, D * 17, (unsigned)g_ni_fps, (unsigned)g_ni_st);
             else snprintf(ov, sizeof ov, "ARCADE 4J  %s  DELAY %d", role == 0 ? "P1+P2" : "P3+P4", D);
-            ui_text(2, 2, ov, 1, g_desyncs ? 0xFFFF4040 : 0xFFFFFFFF);
+            ui_text(2, 2, ov, 1, DESYNC_RECENT(frame) ? 0xFFFF4040 : 0xFFFFFFFF);
         }
         if (g_toast_n > 0) { ui_text(4, 224, g_toast, 1, 0xFFFFFF40); g_toast_n--; }      /* v1.9.2: avisos tambien en el modo de 4 */
         if (g_showfps && role != -2) ui_fps();                           /* v1.9.2: FPS en pantalla */
-        present();
+        present(); g_ni_di++;
         }
-        if ((role >= 0 && g_netinfo == 1) || (g_showfps && role != -2)) netinfo_tick();
+        if (role != -2) netinfo_tick();
         frame++;
         g_frames_done = frame;
     }
@@ -12699,7 +12735,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.3 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.5 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
