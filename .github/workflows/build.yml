@@ -155,6 +155,14 @@ jobs:
           fi
           test "$(grep -c "parche ArcadeStation nv" src/burner/libretro/libretro.cpp)" = "2" || { echo "::error::No se pudo aplicar el parche de datos NV"; exit 1; }
 
+      - name: Irem M92 (Undercover Cops, Hook...) - dibujo mas rapido, mismo resultado (solo toca d_m92.cpp)
+        run: |
+          set -e
+          D=fba/svn-current/trunk/src/burn/drv/irem/d_m92.cpp
+          grep -q "ArcadeStation: las dos pasadas" "$D" || cp d_m92.cpp "$D"
+          grep -q "ArcadeStation: las dos pasadas" "$D" || { echo "::error::No se pudo poner el d_m92.cpp parcheado"; exit 1; }
+          grep -c "draw_layer_both" "$D"
+
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
           # PSL1GHT necesita sus cabeceras (lv2/systime.h, lv2/sysfs.h) en la ruta de includes
