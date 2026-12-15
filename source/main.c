@@ -4615,33 +4615,9 @@ static void hr_blit(uint32_t *base, int dw, int dh)
     }
 }
 
-/* Arcade Station: PERFILES POR JUEGO. Solo los juegos de esta tabla cambian algo; los demas usan lo de siempre.
- * Undercover Cops (Irem M92): cada imagen dibujada cuesta ~20 ms (nucleo + escalado + 5 ms de copiar 960x720 a la pantalla), no cabe
- * en un cuadro de 16,7 ms y el juego solo puede mostrar unas 18 imagenes por segundo (el juego va a 60 pero se ve a tirones).
- * Con zoom x2 (640x480) el copiado baja a ~2,3 ms. Poner USRDIR/noperfil.txt para apagar los perfiles (comparar). */
-struct game_prof { const char *rom; int zoom; };
-static const struct game_prof g_profs[] = { { "uccops", 2 }, { "uccopsj", 2 }, { "uccopsu", 2 }, { "uccopsar", 2 } };
-static char g_prof_name[ROM_NAMELEN];
-static int  g_prof_zoom;
-static int eff_zoom(void)
+static int eff_zoom(void)   /* v0.1.6: sin perfiles por juego (se quito el zoom x2 de Undercover Cops): siempre el zoom normal */
 {
-    if (!(g_ingame || g_adjusting)) return g_zoom;
-    if (strcmp(g_prof_name, g_rom_name)) {
-        char base[ROM_NAMELEN], np[300];
-        FILE *nf;
-        size_t i, n;
-        snprintf(g_prof_name, sizeof g_prof_name, "%s", g_rom_name);
-        g_prof_zoom = 0;
-        snprintf(base, sizeof base, "%s", g_rom_name);
-        n = strlen(base);
-        if (n > 4 && !strcasecmp(base + n - 4, ".zip")) base[n - 4] = 0;
-        snprintf(np, sizeof np, "%s/noperfil.txt", g_dir); nf = fopen(np, "r");
-        if (nf) fclose(nf);
-        else for (i = 0; i < sizeof g_profs / sizeof g_profs[0]; i++)
-            if (!strcasecmp(base, g_profs[i].rom)) g_prof_zoom = g_profs[i].zoom;
-        logf_("perfil de juego: %s -> %s (zoom x%d)", g_rom_name, g_prof_zoom ? "SI" : "ninguno", g_prof_zoom && g_prof_zoom < g_zoom ? g_prof_zoom : g_zoom);
-    }
-    return (g_prof_zoom && g_prof_zoom < g_zoom) ? g_prof_zoom : g_zoom;
+    return g_zoom;
 }
 
 static void gpu_blit_canvas(void)
@@ -12735,7 +12711,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.5 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.6 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
