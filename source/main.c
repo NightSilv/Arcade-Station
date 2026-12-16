@@ -71,7 +71,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
  * Una v1.9.3 y una v1.9.4 se rechazan en el saludo en vez de desincronizarse. */
 /* v1.9.6: captura de pantalla con L2 (local, no toca la red): el protocolo NO cambia, 1vs1 = 7 y modo de 4 = 8 como en la v1.9.5. */
 /* Katari v0.1: protocolo propio, distinto del de NesNet (7/8): un Katari y un NesNet se rechazan en el saludo. */
-#define PROTO_VER      43          /* v0.1.3: el hash del cuadro cambio (mas rapido); 41/42 = v0.1.2 */
+#define PROTO_VER      45          /* v0.1.3: el hash del cuadro cambio (mas rapido); 41/42 = v0.1.2 */
 #define DEFAULT_PORT   7780        /* NesNet 7777, SilverSky 7778, Katari 7779, Arcade Station 7780 */
 #define SCR_W          320        /* Arcade Station: lienzo 320x240 (x3 = 960x720, 4:3 a 720p) */
 #define SCR_H          240
@@ -90,7 +90,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 
 /* v1.8: el modo de 4 jugadores es una COPIA aparte del 1vs1 y habla otro protocolo, asi un host de 1vs1
  * nunca acepta a alguien del modo de 4 (ni al reves). Desde la v1.9.2: 1vs1 = 5, modo de 4 = 6. */
-#define PROTO_VER4     44
+#define PROTO_VER4     46
 
 /* FCEUmm define su "GAMEPAD" como subclase 1 del mando (RETRO_DEVICE_GAMEPAD en su libretro.c) */
 #define NES_DEV_GAMEPAD RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1)
@@ -4975,7 +4975,7 @@ static void core_log_cb(enum retro_log_level level, const char *fmt, ...)
  *   mwalkbl|Lives|3
  * Las lineas de dips.txt mandan sobre la tabla. Si el valor no existe en ese juego, el nucleo lo ignora. */
 struct dip_ov { char key[96]; char val[48]; };
-static struct dip_ov g_dips[64];
+static struct dip_ov g_dips[128];
 static int g_ndips;
 static int g_dips_loaded;
 
@@ -4989,7 +4989,7 @@ static void dip_add(const char *rom, const char *name, const char *val)
     for (i = 0; k[i]; i++) if (k[i] == ' ' || k[i] == '=') k[i] = '_';
     for (j = 0; j < g_ndips; j++)
         if (!strcmp(g_dips[j].key, k)) { snprintf(g_dips[j].val, sizeof g_dips[j].val, "%s", val); return; }
-    if (g_ndips >= 64) return;
+    if (g_ndips >= 128) return;
     snprintf(g_dips[g_ndips].key, sizeof g_dips[g_ndips].key, "%s", k);
     snprintf(g_dips[g_ndips].val, sizeof g_dips[g_ndips].val, "%s", val);
     g_ndips++;
@@ -5029,6 +5029,151 @@ static const char *dip_lookup(const char *key)
     return NULL;
 }
 
+/* v0.1.7: AJUSTES DEL JUEGO. El nucleo declara sus opciones con SET_VARIABLES ("clave", "Nombre; (Default) A|A|B|C"); aqui se guardan solo
+ * los interruptores DIP (clave con "_dipswitch_") para poder mostrarlos y cambiarlos desde el menu. Responder false a SET_VARIABLES es lo de siempre. */
+#define GD_MAXOPT 48
+#define GD_MAXVAL 32
+struct gd_opt { char key[96]; char name[48]; char defv[48]; int nval; char val[GD_MAXVAL][48]; };
+static struct gd_opt g_gd[GD_MAXOPT];
+static int g_ngd;
+static int g_dipq_n, g_dipq_opt[GD_MAXOPT], g_dipq_idx[GD_MAXOPT];   /* v0.1.7 ONLINE: cambios de ajustes que se aplican en el cuadro g_dipq_F (en las dos consolas) */
+static uint32_t g_dipq_F = 0xFFFFFFFFu;
+static int g_dip_update;          /* 1 = el proximo retro_run avisa al nucleo (GET_VARIABLE_UPDATE) de que cambiaron los interruptores */
+
+static void gd_capture(const struct retro_variable *v)
+{
+    g_ngd = 0;
+    for (; v && v->key && g_ngd < GD_MAXOPT; v++) {
+        struct gd_opt *o = &g_gd[g_ngd];
+        const char *d = v->value, *sc, *q;
+        size_t n;
+        if (!d || !strstr(v->key, "_dipswitch_")) continue;
+        sc = strchr(d, ';');
+        if (!sc) continue;
+        memset(o, 0, sizeof *o);
+        snprintf(o->key, sizeof o->key, "%s", v->key);
+        n = (size_t)(sc - d); if (n >= sizeof o->name) n = sizeof o->name - 1;
+        memcpy(o->name, d, n); o->name[n] = 0;
+        q = sc + 1; while (*q == ' ') q++;
+        {   /* primer valor = "(Default) X": solo se guarda X como valor por defecto; los demas son las opciones */
+            int first = 1;
+            while (*q) {
+                const char *e = strchr(q, '|');
+                size_t L = e ? (size_t)(e - q) : strlen(q);
+                char tmp[48];
+                if (L >= sizeof tmp) L = sizeof tmp - 1;
+                memcpy(tmp, q, L); tmp[L] = 0;
+                if (first) {
+                    snprintf(o->defv, sizeof o->defv, "%s", strncmp(tmp, "(Default) ", 10) == 0 ? tmp + 10 : tmp);
+                    first = 0;
+                } else if (o->nval < GD_MAXVAL) {
+                    snprintf(o->val[o->nval], sizeof o->val[0], "%s", tmp);
+                    o->nval++;
+                }
+                if (!e) break;
+                q = e + 1;
+            }
+        }
+        if (o->nval > 0) g_ngd++;
+    }
+}
+
+static void dip_set_key(const char *k, const char *v)
+{
+    int j;
+    for (j = 0; j < g_ndips; j++)
+        if (!strcmp(g_dips[j].key, k)) { snprintf(g_dips[j].val, sizeof g_dips[j].val, "%s", v); return; }
+    if (g_ndips >= 128) return;
+    snprintf(g_dips[g_ndips].key, sizeof g_dips[g_ndips].key, "%s", k);
+    snprintf(g_dips[g_ndips].val, sizeof g_dips[g_ndips].val, "%s", v);
+    g_ndips++;
+}
+
+/* indice (dentro de o->val) del valor que esta en uso: el de dips.txt / el menu, o el por defecto del juego */
+static int gd_cur_idx(const struct gd_opt *o)
+{
+    const char *p = strstr(o->key, "_dipswitch_"), *v = NULL;
+    int j, k;
+    if (!g_dips_loaded) dips_load();
+    if (p) {
+        p += 11;
+        for (j = 0; j < g_ndips; j++) if (!strcmp(g_dips[j].key, p)) { v = g_dips[j].val; break; }
+    }
+    if (!v) v = o->defv;
+    for (k = 0; k < o->nval; k++) if (!strcasecmp(o->val[k], v)) return k;
+    return 0;
+}
+
+/* nombre del juego dentro de la clave ("...dipswitch_<juego>_<Nombre_con_guiones>"); 0 si no se puede saber (nombres repetidos "_1") */
+static int gd_game_of(const struct gd_opt *o, char *game, size_t cap)
+{
+    const char *p = strstr(o->key, "_dipswitch_");
+    char nm[56];
+    size_t i, pl, nl;
+    if (!p) return 0;
+    p += 11;
+    for (i = 0; o->name[i] && i < sizeof nm - 1; i++) nm[i] = (o->name[i] == ' ' || o->name[i] == '=') ? '_' : o->name[i];
+    nm[i] = 0;
+    pl = strlen(p); nl = strlen(nm);
+    if (pl <= nl + 1 || strcmp(p + pl - nl, nm) || p[pl - nl - 1] != '_') return 0;
+    if (pl - nl - 1 >= cap) return 0;
+    memcpy(game, p, pl - nl - 1);
+    game[pl - nl - 1] = 0;
+    return 1;
+}
+
+static int read_whole_file(const char *path, uint8_t **buf, size_t *size);
+static void ui_message(const char *, const char *, int);
+static void fit_px(char *, size_t, const char *, int, int);
+
+/* edita USRDIR/dips.txt sin tocar el resto: quita las lineas de 'game' (todas si name == NULL, o solo la de ese interruptor) y, si val != NULL,
+ * agrega "game|name|val" al final. Mantiene los comentarios y las lineas de otros juegos. */
+static void dips_file_edit(const char *game, const char *name, const char *val)
+{
+    char path[300], *in = NULL, *out;
+    uint8_t *b = NULL;
+    size_t n = 0, o = 0, i, cap;
+    FILE *f;
+    snprintf(path, sizeof path, "%s/dips.txt", g_dir);
+    if (read_whole_file(path, &b, &n)) in = (char *)b; else n = 0;
+    if (!in && !val) return;
+    cap = n + 8 + strlen(game) + (name ? strlen(name) : 0) + (val ? strlen(val) : 0);
+    out = (char *)malloc(cap);
+    if (!out) { free(in); return; }
+    i = 0;
+    while (i < n) {
+        size_t ls = i, le;
+        char tmp[200], *a, *bb, *c;
+        int drop = 0;
+        while (i < n && in[i] != '\n') i++;
+        le = i;
+        if (i < n) i++;
+        if (in[ls] != '#' && le - ls < sizeof tmp) {
+            memcpy(tmp, in + ls, le - ls); tmp[le - ls] = 0;
+            a = tmp; bb = strchr(a, '|');
+            if (bb) {
+                *bb++ = 0; c = strchr(bb, '|');
+                if (c) { *c = 0; if (!strcmp(a, game) && (!name || !strcmp(bb, name))) drop = 1; }
+            }
+        }
+        if (!drop) { memcpy(out + o, in + ls, le - ls); o += le - ls; out[o++] = '\n'; }
+    }
+    if (val && name) o += (size_t)snprintf(out + o, cap - o, "%s|%s|%s\n", game, name, val);
+    f = fopen(path, "wb");
+    if (f) { fwrite(out, 1, o, f); fclose(f); }
+    free(out); free(in);
+}
+
+/* aplica el valor idx del interruptor o: queda en memoria (lo lee el nucleo) y en dips.txt (para la proxima vez) */
+static void gd_commit(const struct gd_opt *o, int idx)
+{
+    char game[48];
+    const char *p = strstr(o->key, "_dipswitch_");
+    if (p) dip_set_key(p + 11, o->val[idx]);
+    if (gd_game_of(o, game, sizeof game)) dips_file_edit(game, o->name, o->val[idx]);
+    logf_("ajustes: %s = %s", o->key, o->val[idx]);
+}
+
 static bool env_cb(unsigned cmd, void *data)
 {
     switch (cmd) {
@@ -5054,6 +5199,13 @@ static bool env_cb(unsigned cmd, void *data)
         v->value = val;
         return true;
     }
+    case RETRO_ENVIRONMENT_SET_VARIABLES:              /* v0.1.7: solo se anotan los interruptores DIP; la respuesta es la de siempre (false) */
+        gd_capture((const struct retro_variable *)data);
+        return false;
+    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:        /* v0.1.7: true una sola vez despues de cambiar ajustes del juego */
+        *(bool *)data = g_dip_update ? true : false;
+        g_dip_update = 0;
+        return true;
     case RETRO_ENVIRONMENT_GET_CAN_DUPE:
         *(bool *)data = true;
         return true;
@@ -5807,7 +5959,7 @@ static void step_frame4(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4)
 /* ------------------------------------------------------------------ */
 /* Red: mensajes de 16 bytes, TCP, poll() con espera propia            */
 /* ------------------------------------------------------------------ */
-enum { M_HELLO = 1, M_PING, M_PONG, M_CFG, M_START, M_INPUT, M_QUIT, M_REJECT, M_RESET, M_GAME, M_STATE, M_INPUT2 };   /* v1.9.1: M_RESET (frame = cuadro en que ambos reinician); v1.9.2: M_GAME (cambio de juego) */
+enum { M_HELLO = 1, M_PING, M_PONG, M_CFG, M_START, M_INPUT, M_QUIT, M_REJECT, M_RESET, M_GAME, M_STATE, M_INPUT2, M_DIP };   /* v1.9.1: M_RESET (frame = cuadro en que ambos reinician); v1.9.2: M_GAME (cambio de juego) */
 /* v1.9.4: M_STATE = el host manda un estado guardado: frame = cuadro en que los dos lo cargan, v1 = bytes, v2 = CRC32 de los datos;
  * justo despues de este mensaje de 16 bytes vienen v1 bytes sin marco (ver net_send_raw / net_recv_raw). */
 /* v1.9.2: M_GAME, campo 'a': pregunta del host (v1 = CRC32 de la ROM, v2 = tamano) / "la tengo" / "no la tengo" /
@@ -6352,6 +6504,92 @@ static void code_pretty(const char *code, char *out)
 /* ------------------------------------------------------------------ */
 /* Handshake                                                           */
 /* ------------------------------------------------------------------ */
+/* v0.1.7: ajustes del juego en ONLINE. M_DIP: a = 0 (al conectar: se aplica ya) o 1 (frame = cuadro en que los dos lo aplican);
+ * input = numero de opcion, v1 = numero de valor, v2 = CRC32 del nombre de la opcion (comprobacion). Las dos consolas tienen el mismo nucleo,
+ * asi que la lista de opciones es la misma y en el mismo orden. */
+static void dip_apply_one(int opt, int idx, int persist)
+{
+    const char *p;
+    if (opt < 0 || opt >= g_ngd || idx < 0 || idx >= g_gd[opt].nval) return;
+    if (persist) { gd_commit(&g_gd[opt], idx); }
+    else if ((p = strstr(g_gd[opt].key, "_dipswitch_")) != NULL) dip_set_key(p + 11, g_gd[opt].val[idx]);
+    g_dip_update = 1;
+}
+
+static int dip_send_one(int opt, int idx, int a, uint32_t F)
+{
+    Msg m;
+    memset(&m, 0, sizeof m);
+    m.type = M_DIP; m.a = (uint8_t)a; m.input = (uint16_t)opt; m.frame = F; m.v1 = (uint32_t)idx;
+    m.v2 = crc32_buf((const uint8_t *)g_gd[opt].key, strlen(g_gd[opt].key));
+    return net_send(&m);
+}
+
+/* el host manda TODOS sus ajustes (dips.txt + tabla) al amigo al conectar, ANTES de cargar el juego (el nucleo todavia no declaro sus opciones, por eso
+ * van como texto "clave<TAB>valor"). El amigo descarta los suyos y usa los del host: asi tambien valen despues de cambiar de juego. 1 = ok */
+static int dip_send_all(void)
+{
+    static char blob[128 * 150];
+    size_t n = 0;
+    int i;
+    Msg m;
+    if (!g_dips_loaded) dips_load();
+    for (i = 0; i < g_ndips; i++)
+        n += (size_t)snprintf(blob + n, sizeof blob - n, "%s\t%s\n", g_dips[i].key, g_dips[i].val);
+    memset(&m, 0, sizeof m); m.type = M_DIP; m.a = 2; m.v1 = (uint32_t)n;
+    if (!net_send(&m)) return 0;
+    if (n && !net_send_raw((const uint8_t *)blob, n)) return 0;
+    logf_("ajustes: mande %d ajustes al amigo", g_ndips);
+    return 1;
+}
+
+/* llega un M_DIP (en el inicio o durante la partida) */
+static void dip_on_msg(const Msg *m)
+{
+    int opt = (int)m->input, idx = (int)m->v1;
+    if (m->a == 2) {                      /* ajustes completos del host (al conectar): reemplazan a los mios */
+        static char blob[128 * 150 + 1];
+        size_t n = m->v1;
+        char *l, *e;
+        if (n > sizeof blob - 1) return;
+        if (n && !net_recv_raw((uint8_t *)blob, n)) return;
+        blob[n] = 0;
+        g_ndips = 0; g_dips_loaded = 1;
+        for (l = blob; *l; l = e) {
+            char *t;
+            e = strchr(l, '\n'); if (e) *e++ = 0; else e = l + strlen(l);
+            t = strchr(l, '\t');
+            if (t) { *t++ = 0; dip_set_key(l, t); }
+        }
+        logf_("ajustes: recibi %d ajustes del host", g_ndips);
+        return;
+    }
+    if (opt < 0 || opt >= g_ngd || idx < 0 || idx >= g_gd[opt].nval) return;
+    if (m->v2 != crc32_buf((const uint8_t *)g_gd[opt].key, strlen(g_gd[opt].key))) { logf_("ajustes: opcion %d no coincide, se ignora", opt); return; }
+    if (m->a == 0) { dip_apply_one(opt, idx, 0); return; }
+    if (g_dipq_F != m->frame) { g_dipq_n = 0; g_dipq_F = m->frame; }
+    if (g_dipq_n < GD_MAXOPT) { g_dipq_opt[g_dipq_n] = opt; g_dipq_idx[g_dipq_n] = idx; g_dipq_n++; }
+}
+
+/* el host manda los cambios en cola (los elegidos en AJUSTES) para el cuadro F; el M_RESET lo manda el codigo de siempre. */
+static int dip_send_queue(uint32_t F)
+{
+    int i;
+    g_dipq_F = F;
+    for (i = 0; i < g_dipq_n; i++) if (!dip_send_one(g_dipq_opt[i], g_dipq_idx[i], 1, F)) return 0;
+    return 1;
+}
+
+/* justo antes de emular el cuadro 'frame': si es el de los ajustes en cola, se aplican (el host tambien los guarda en su dips.txt) */
+static void dip_queue_due(uint32_t frame, int role)
+{
+    int i;
+    if (g_dipq_n <= 0 || g_dipq_F != frame) return;
+    for (i = 0; i < g_dipq_n; i++) dip_apply_one(g_dipq_opt[i], g_dipq_idx[i], role == 0);
+    logf_("ajustes: %d cambios aplicados en el frame %u", g_dipq_n, (unsigned)frame);
+    g_dipq_n = 0; g_dipq_F = NO_FRAME;
+}
+
 static int cmp_u32(const void *a, const void *b)
 {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
@@ -6394,6 +6632,7 @@ static int handshake_host(int *outD)
 
     memset(&m, 0, sizeof m); m.type = M_CFG; m.v1 = (uint32_t)D; m.v2 = rtt[2];
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
+    if (!dip_send_all()) { g_err = "SE CORTO LA CONEXION"; return 0; }     /* v0.1.7: los ajustes del juego los manda el host */
     memset(&m, 0, sizeof m); m.type = M_START;
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
     *outD = D;
@@ -6424,6 +6663,8 @@ static int handshake_client(int *outD)
             if (!net_send(&p)) { g_err = "SE CORTO LA CONEXION"; return 0; }
         } else if (m.type == M_CFG) {
             D = (int)m.v1; haveD = 1;
+        } else if (m.type == M_DIP) {
+            dip_on_msg(&m);
         } else if (m.type == M_START && haveD) {
             *outD = clamp_i(D, 1, 20);
             return 1;
@@ -6467,6 +6708,7 @@ static int handshake_host4(int *outD)
 
     memset(&m, 0, sizeof m); m.type = M_CFG; m.v1 = (uint32_t)D; m.v2 = rtt[2]; m.a = (uint8_t)g_mode4;   /* modo multijugador (2v2 / 2v1 / 1v2) */
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
+    if (!dip_send_all()) { g_err = "SE CORTO LA CONEXION"; return 0; }     /* v0.1.7 */
     memset(&m, 0, sizeof m); m.type = M_START;
     if (!net_send(&m)) { g_err = "SE CORTO LA CONEXION"; return 0; }
     *outD = D;
@@ -6497,6 +6739,8 @@ static int handshake_client4(int *outD)
             if (!net_send(&p)) { g_err = "SE CORTO LA CONEXION"; return 0; }
         } else if (m.type == M_CFG) {
             D = (int)m.v1; haveD = 1; g_mode4 = m.a <= 2 ? (int)m.a : 0;
+        } else if (m.type == M_DIP) {
+            dip_on_msg(&m);
         } else if (m.type == M_START && haveD) {
             *outD = clamp_i(D, 1, 20);
             logf_("multijugador: modo %d (0=2v2 1=2v1 2=1v2)", g_mode4);
@@ -6585,7 +6829,7 @@ static void ui_keepalive(void)
 static int ui_rom_select(int pick_only);     /* v1.9.2: definido mas abajo; con pick_only = 1 solo elige (no carga) */
 static void ui_show(const char *l1, const char *l2, const char *l3);
 
-enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT };
+enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT, MK_DIPS };
 
 /* v1.9.1: menu de R2.
  *   SOLO:   CONTINUAR / GUARDAR ESTADO / CARGAR ESTADO / REINICIAR EL JUEGO / SALIR DE LA PARTIDA
@@ -6597,9 +6841,91 @@ enum { MK_CONT, MK_SAVE, MK_LOAD, MK_GAME, MK_RESET, MK_EXIT };
 static void hr_nrect(int x0, int y0, int x1, int y1, int r, int th, uint32_t col, int fill_a);
 static void sm_tile_icon(int kind, int cx, int cy, int s, uint32_t col);
 static void sm_draw_tile(int x0, int y0, int x1, int y1, int on, int dim, int icon, const char *lab, const char *sub, int big);
+/* v0.1.7: AJUSTES DEL JUEGO (desde el menu R3, solo en LOCAL). Cuadros 2 x 3 por pagina con los interruptores DIP del juego (los da el
+ * nucleo). Arriba/abajo recorren los cuadros, izquierda/derecha cambian el valor, X acepta (se guarda en dips.txt y el juego se reinicia),
+ * O vuelve sin cambios, START restaura los valores del juego. Devuelve 1 = hay que reiniciar el juego. */
+static int ui_game_dips(int online)
+{
+    static const HHint hh[4] = { { "< >", "CAMBIAR", HC_BG }, { "X", "ACEPTAR", HC_BX }, { "O", "VOLVER", HC_BO }, { "START", "RESTAURAR", HC_BG } };
+    int nh = online ? 3 : 4;
+    int sel = 0, i, changed = 0, n = g_ngd, pend[GD_MAXOPT];
+    char game[48];
+    if (n <= 0) { ui_message("ESTE JUEGO NO TIENE", "AJUSTES PARA CAMBIAR", 100); return 0; }
+    for (i = 0; i < n; i++) pend[i] = gd_cur_idx(&g_gd[i]);
+    g_dipq_n = 0;
+    g_stage = "ajustes-juego";
+    ui_prime();
+    while (g_running) {
+        uint16_t e;
+        int page, pages = (n + 5) / 6;
+        pump();
+        e = ui_edges();
+        if (e & UI_UP)   sel = (sel + n - 1) % n;
+        if (e & UI_DOWN) sel = (sel + 1) % n;
+        if (e & UI_LEFT)  pend[sel] = (pend[sel] + g_gd[sel].nval - 1) % g_gd[sel].nval;
+        if (e & UI_RIGHT) pend[sel] = (pend[sel] + 1) % g_gd[sel].nval;
+        if (e & UI_CANCEL) break;
+        if (e & UI_OK) {
+            for (i = 0; i < n; i++)
+                if (pend[i] != gd_cur_idx(&g_gd[i])) {
+                    if (online) { g_dipq_opt[g_dipq_n] = i; g_dipq_idx[g_dipq_n] = pend[i]; g_dipq_n++; }   /* online: se aplica despues, en el mismo cuadro en las dos consolas */
+                    else gd_commit(&g_gd[i], pend[i]);
+                    changed = 1;
+                }
+            if (changed && !online) g_dip_update = 1;
+            break;
+        }
+        if ((e & UI_START) && !online) {            /* restaurar: se borran los ajustes de este juego en dips.txt y vuelve lo de fabrica */
+            if (gd_game_of(&g_gd[0], game, sizeof game)) dips_file_edit(game, NULL, NULL);
+            g_dips_loaded = 0;
+            dips_load();
+            for (i = 0; i < n; i++) pend[i] = gd_cur_idx(&g_gd[i]);
+            changed = 1; g_dip_update = 1;
+            logf_("ajustes: restaurados los valores del juego");
+        }
+        page = sel / 6;
+        if (hr_usable()) {
+            char sub[48];
+            int p0 = page * 6;
+            snprintf(sub, sizeof sub, "Ajustes del juego  �  %d/%d", page + 1, pages);
+            hr_head(sub);
+            for (i = 0; i < 6 && p0 + i < n; i++) {
+                const struct gd_opt *o = &g_gd[p0 + i];
+                int on = (p0 + i == sel), x0 = 70 + (i & 1) * 590, y0 = 214 + (i >> 1) * 134, x1 = x0 + 560, y1 = y0 + 116;
+                uint32_t col = on ? HC_RED : HC_GRID;
+                char nm[64], vf[64];
+                hr_nrect(x0, y0, x1, y1, 14, on ? 5 : 3, col, 205);
+                fit_px(nm, sizeof nm, o->name, 500, FS_S);
+                hr_text(x0 + 24, y0 + 36, nm, FS_S, HC_DIM, 2);
+                fit_px(vf, sizeof vf, o->val[pend[p0 + i]], 420, FS_M);
+                hr_textc((x0 + x1) / 2, y0 + 88, vf, FS_M, on ? HC_WHITE : HC_DIM);
+                if (on) { hr_text(x0 + 24, y0 + 88, "<", FS_M, col, 2); hr_text(x1 - 44, y0 + 88, ">", FS_M, col, 2); }
+            }
+            hr_text(70, 640, online ? "Se aplican a los dos y el juego se reinicia" : "Se aplican al aceptar y el juego se reinicia", FS_S, HC_DIM, 2);
+            hr_hints(hh, nh);
+            present();
+#ifdef NESNET_HOST
+            sleep_ms(16);
+#endif
+            continue;
+        }
+        ui_clear();
+        ui_center(20, "AJUSTES DEL JUEGO", 2, 0xFFFFD040);
+        ui_center(66, g_gd[sel].name, 1, 0xFFFFFFFF);
+        ui_center(86, g_gd[sel].val[pend[sel]], 1, 0xFF80FF80);
+        ui_center(196, "IZQ/DER: CAMBIAR   X: ACEPTAR", 1, 0xFF8080A0);
+        ui_center(210, "O: VOLVER   START: RESTAURAR", 1, 0xFF8080A0);
+        present();
+#ifdef NESNET_HOST
+        sleep_ms(16);
+#endif
+    }
+    return changed;
+}
+
 static int solo_menu(int online, int host)
 {
-    int kinds[6], nk = 0, sel = 0, r = -1, confirm = -1, x, y, i;
+    int kinds[8], nk = 0, sel = 0, r = -1, confirm = -1, x, y, i;
     int slotmode = 0, ssel = g_state_slot;       /* 0 = menu, 1 = elegir ranura para guardar, 2 = para cargar */
     int st = !online || host;                 /* v1.9.4: online, solo el HOST ve guardar/cargar estado */
     int ex[STATE_SLOTS];
@@ -6607,6 +6933,7 @@ static int solo_menu(int online, int host)
     kinds[nk++] = MK_CONT;
     if (st) { kinds[nk++] = MK_SAVE; kinds[nk++] = MK_LOAD; }
     if (online && host) kinds[nk++] = MK_GAME;
+    if (!online || host) kinds[nk++] = MK_DIPS;         /* v0.1.7: AJUSTES DEL JUEGO: en local, y en online solo el host (los manda al amigo) */
     kinds[nk++] = MK_RESET; kinds[nk++] = MK_EXIT;
     for (i = 0; i < STATE_SLOTS; i++) ex[i] = st ? state_exists(i) : 0;
     memcpy(g_fb_save, g_fb, sizeof g_fb);
@@ -6655,6 +6982,10 @@ static int solo_menu(int online, int host)
                 else if (k == MK_SAVE) { slotmode = 1; ssel = g_state_slot; note = NULL; }
                 else if (k == MK_LOAD) { slotmode = 2; ssel = g_state_slot; note = NULL; }
                 else if (k == MK_GAME) r = 3;          /* el selector de juegos hace de confirmacion (O: volver) */
+                else if (k == MK_DIPS) {
+                    if (ui_game_dips(online)) r = 2;         /* cambiaron los ajustes: el juego se reinicia */
+                    else { ui_prime(); g_stage = "menu-solo"; g_bd_dirty = 1; }
+                }
                 else confirm = k;
             }
         }
@@ -6698,8 +7029,8 @@ static int solo_menu(int online, int host)
                 if (note) hr_textc(640, 618, note, FS_S, HC_AMBER);
                 hr_hints(slotmode == 1 ? hg : hl2, 2);
             } else {
-                static const char *const nm[6] = { "CONTINUAR", "GUARDAR", "CARGAR", "CAMBIAR JUEGO", "REINICIAR", "SALIR" };
-                static const int ic[6] = { 0, 1, 2, 3, 4, 5 };
+                static const char *const nm[7] = { "CONTINUAR", "GUARDAR", "CARGAR", "CAMBIAR JUEGO", "REINICIAR", "SALIR", "AJUSTES" };
+                static const int ic[7] = { 0, 1, 2, 3, 4, 5, 10 };
                 const char *hl = NULL;
                 hr_textc(640, 128, "MENÚ", FS_H, HC_WHITE);
                 for (i = 0; i < nk; i++) {
@@ -6708,6 +7039,7 @@ static int solo_menu(int online, int host)
                     sm_draw_tile(x0, y0, x0 + 290, y0 + 182, i == sel, 0, ic[kinds[i]], nm[kinds[i]], NULL, 0);
                 }
                 if (online && kinds[sel] == MK_GAME) hl = "Se le pregunta antes a tu amigo";
+                else if (online && kinds[sel] == MK_DIPS) hl = "Se aplican a los dos y el juego se reinicia";
                 else if (online && (kinds[sel] == MK_RESET || kinds[sel] == MK_EXIT)) hl = "Reiniciar y salir: para los dos";
                 else if (online && st && (kinds[sel] == MK_SAVE || kinds[sel] == MK_LOAD)) hl = "Solo el anfitrión guarda y carga";
                 if (hl) hr_textc(640, 618, hl, FS_S, HC_DIM);
@@ -6750,6 +7082,7 @@ static int solo_menu(int online, int host)
                 case MK_LOAD:  snprintf(l, sizeof l, "CARGAR ESTADO"); break;
                 case MK_GAME:  snprintf(l, sizeof l, "%s", "CAMBIAR DE JUEGO"); break;
                 case MK_RESET: snprintf(l, sizeof l, "%s", "REINICIAR EL JUEGO"); break;
+                case MK_DIPS:  snprintf(l, sizeof l, "AJUSTES DEL JUEGO"); break;
                 default:       snprintf(l, sizeof l, "%s", "SALIR DE LA PARTIDA"); break;
                 }
                 {
@@ -7121,6 +7454,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
                 if (role >= 0) {
                     Msg rq;
                     uint32_t F = frame + (uint32_t)D;
+                    if (g_dipq_n && !peer_gone && !dip_send_queue(F)) peer_gone = 1;      /* v0.1.7: ajustes elegidos en AJUSTES (solo el host), antes del reinicio */
                     memset(&rq, 0, sizeof rq); rq.type = M_RESET; rq.frame = F;
                     if (!peer_gone && !net_send(&rq)) peer_gone = 1;
                     rst_add(rst, F);
@@ -7185,6 +7519,8 @@ static int session_loop(int role, int D, uint32_t maxframes)
                     rem[m.frame % RING] = m.input;
                     have[m.frame % RING] = 1;
                     if (m.v1 != NO_FRAME) { rem_f[m.v1 % RING] = m.v1; rem_c[m.v1 % RING] = m.v2; COMPARE(m.v1); }
+                } else if (m.type == M_DIP) {
+                    dip_on_msg(&m);
                 } else if (m.type == M_RESET) {
                     rst_add(rst, m.frame);
                 } else if (m.type == M_STATE) {                     /* v1.9.4: el host manda un estado guardado */
@@ -7209,7 +7545,9 @@ static int session_loop(int role, int D, uint32_t maxframes)
 
         /* v1.9.1: reinicio sincronizado (o, en las pruebas de PC, el de la referencia) justo antes de emular este cuadro */
         {
-            int due = rst_due(rst, frame);
+            int due;
+            dip_queue_due(frame, role);                   /* v0.1.7: ajustes en cola, justo antes del reinicio del mismo cuadro */
+            due = rst_due(rst, frame);
 #ifdef NESNET_HOST
             if (role == -2 && (frame == g_ref_reset[0] || frame == g_ref_reset[1])) due = 1;
 #endif
@@ -7363,6 +7701,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
             if (xr == 2) {
                 Msg rq;
                 uint32_t F = frame + (uint32_t)D;
+                if (g_dipq_n && !peer_gone && !dip_send_queue(F)) peer_gone = 1;      /* v0.1.7 */
                 memset(&rq, 0, sizeof rq); rq.type = M_RESET; rq.frame = F;
                 if (!peer_gone && !net_send(&rq)) peer_gone = 1;
                 rst_add(rst, F);
@@ -7430,6 +7769,8 @@ static int session_loop4(int role, int D, uint32_t maxframes)
                     if (m.v1 != NO_FRAME) { rem_f[m.v1 % RING] = m.v1; rem_c[m.v1 % RING] = m.v2; COMPARE4(m.v1); }
                 } else if (m.type == M_INPUT2) {
                     rem2[m.frame % RING] = m.input;
+                } else if (m.type == M_DIP) {
+                    dip_on_msg(&m);
                 } else if (m.type == M_RESET) {
                     rst_add(rst, m.frame);
                 } else if (m.type == M_STATE) {                     /* v1.9.4: el host manda un estado guardado */
@@ -7457,7 +7798,9 @@ static int session_loop4(int role, int D, uint32_t maxframes)
 
         /* v1.9.1: reinicio sincronizado (igual que en el 1vs1) */
         {
-            int due = rst_due(rst, frame);
+            int due;
+            dip_queue_due(frame, role);                   /* v0.1.7: ajustes en cola, justo antes del reinicio del mismo cuadro */
+            due = rst_due(rst, frame);
 #ifdef NESNET_HOST
             if (role == -2 && (frame == g_ref_reset[0] || frame == g_ref_reset[1])) due = 1;
 #endif
@@ -12711,7 +13054,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.6 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.7 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
