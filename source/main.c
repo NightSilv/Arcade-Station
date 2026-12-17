@@ -6970,11 +6970,12 @@ static int solo_menu(int online, int host)
             }
         } else {
             /* cuadros 3 por fila: izq/der dentro de la fila, arriba/abajo entre filas */
-            int cc = sel % 3, rr = sel / 3, rc = nk - rr * 3 > 3 ? 3 : nk - rr * 3;
-            if (e & UI_LEFT)  { cc = (cc + rc - 1) % rc; sel = rr * 3 + cc; note = NULL; }
-            if (e & UI_RIGHT) { cc = (cc + 1) % rc; sel = rr * 3 + cc; note = NULL; }
-            if (e & UI_UP)   { sel = sel >= 3 ? sel - 3 : (nk > 3 ? (sel + 3 < nk ? sel + 3 : nk - 1) : sel); note = NULL; }
-            if (e & UI_DOWN) { sel = sel + 3 < nk ? sel + 3 : (sel >= 3 ? sel - 3 : sel); note = NULL; }
+            int NC = nk > 6 ? 4 : 3;          /* v0.1.7: con 7 cuadros (host online) van 4 + 3 para que todos entren en pantalla */
+            int cc = sel % NC, rr = sel / NC, rc = nk - rr * NC > NC ? NC : nk - rr * NC;
+            if (e & UI_LEFT)  { cc = (cc + rc - 1) % rc; sel = rr * NC + cc; note = NULL; }
+            if (e & UI_RIGHT) { cc = (cc + 1) % rc; sel = rr * NC + cc; note = NULL; }
+            if (e & UI_UP)   { sel = sel >= NC ? sel - NC : (nk > NC ? (sel + NC < nk ? sel + NC : nk - 1) : sel); note = NULL; }
+            if (e & UI_DOWN) { sel = sel + NC < nk ? sel + NC : (sel >= NC ? sel - NC : sel); note = NULL; }
             k = kinds[sel];
             if (e & UI_CANCEL) r = 0;
             else if (e & (UI_OK | UI_START)) {
@@ -7034,9 +7035,11 @@ static int solo_menu(int online, int host)
                 const char *hl = NULL;
                 hr_textc(640, 128, "MENÚ", FS_H, HC_WHITE);
                 for (i = 0; i < nk; i++) {
-                    int rr = i / 3, rc = nk - rr * 3 > 3 ? 3 : nk - rr * 3;
-                    int x0 = 190 + ((3 - rc) * 310) / 2 + (i % 3) * 310, y0 = 170 + rr * 210;
-                    sm_draw_tile(x0, y0, x0 + 290, y0 + 182, i == sel, 0, ic[kinds[i]], nm[kinds[i]], NULL, 0);
+                    int NC = nk > 6 ? 4 : 3, tw = NC == 4 ? 270 : 290, gp = NC == 4 ? 20 : 20;
+                    int rr = i / NC, rc = nk - rr * NC > NC ? NC : nk - rr * NC;
+                    int rowW = rc * tw + (rc - 1) * gp;
+                    int x0 = (1280 - rowW) / 2 + (i % NC) * (tw + gp), y0 = (NC == 4 ? 190 : 170) + rr * 210;
+                    sm_draw_tile(x0, y0, x0 + tw, y0 + 182, i == sel, 0, ic[kinds[i]], (NC == 4 && kinds[i] == MK_GAME) ? "OTRO JUEGO" : nm[kinds[i]], NULL, 0);   /* con 4 por fila el cuadro es mas angosto */
                 }
                 if (online && kinds[sel] == MK_GAME) hl = "Se le pregunta antes a tu amigo";
                 else if (online && kinds[sel] == MK_DIPS) hl = "Se aplican a los dos y el juego se reinicia";
@@ -13054,7 +13057,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.7 (nucleo FB Alpha 2012, solo local; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.1.8 (nucleo FB Alpha 2012, local y online; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
