@@ -278,6 +278,24 @@ static int      g_noskip;       /* 1 si existe USRDIR/noskip.txt: apaga el salto
 #define SKIP_ON_US   6000
 #define SKIP_MAXRUN  3
 
+/* v0.2.0: medidor de tiempos que los drivers de Data East (d_cninja.cpp) e Irem (d_m92.cpp) rellenan dentro del nucleo (ticks del reloj del PPU, 79.8 MHz).
+ * "weak": si el nucleo no lo trae (prueba en PC), simplemente no se muestra. */
+extern volatile unsigned long long as_prof[24] __attribute__((weak));
+static unsigned prof_us(unsigned long long ticks, unsigned long long n) { return n ? (unsigned)(ticks * 10ull / 798ull / n) : 0u; }
+static void prof_report(void)
+{
+    unsigned long long p[24];
+    int i;
+    if (!as_prof) return;
+    for (i = 0; i < 24; i++) { p[i] = as_prof[i]; as_prof[i] = 0; }
+    if (p[0])
+        logf_("medidor Data East (us por cuadro): cuadros=%u CPUs=%u sonido=%u | dibujados=%u paleta+scroll=%u limpiar=%u fondos=%u sprites=%u frente+copia=%u",
+              (unsigned)p[0], prof_us(p[1], p[0]), prof_us(p[2], p[0]), (unsigned)p[3], prof_us(p[4], p[3]), prof_us(p[5], p[3]),
+              prof_us(p[6], p[3]), prof_us(p[7], p[3]), prof_us(p[8], p[3]));
+    if (p[12])
+        logf_("medidor Irem (us por cuadro): cuadros=%u total=%u | dibujados=%u capas=%u paleta+sprites+copia=%u",
+              (unsigned)p[12], prof_us(p[13], p[12]), (unsigned)p[16], prof_us(p[14], p[16]), prof_us(p[15], p[16]));
+}
 static uint32_t g_ni_di, g_hb_gfps, g_hb_ifps;   /* contador de FPS: cuadros del juego y cuadros dibujados por segundo (se escriben en el log) */
 static void heartbeat(void)
 {
@@ -289,6 +307,7 @@ static void heartbeat(void)
             logf_("tiempos por cuadro (us): nucleo=%u escalado=%u (hash=%u) dibujo=%u present_total=%u",
                   (unsigned)((g_tm_run - g_tm_scale) / 120u), (unsigned)(g_tm_scale / 120u), (unsigned)(g_tm_hash / 120u),
                   (unsigned)(g_tm_draw / 120u), (unsigned)(g_tm_pres / 120u));
+        prof_report();
         g_tm_run = g_tm_scale = g_tm_draw = g_tm_pres = g_tm_hash = 0;
     }
 }
@@ -5174,6 +5193,32 @@ static void gd_commit(const struct gd_opt *o, int idx)
     logf_("ajustes: %s = %s", o->key, o->val[idx]);
 }
 
+static char g_savedir[320];
+
+/* v0.1.9: crea USRDIR/datos_juegos y mueve ahi los .fs y .nv que quedaron sueltos en USRDIR (si ya existe uno con ese nombre en la carpeta, no se pisa) */
+static void savedir_setup(void)
+{
+    DIR *d;
+    struct dirent *e;
+    int moved = 0;
+    snprintf(g_savedir, sizeof g_savedir, "%s/datos_juegos", g_dir);
+    mkdir(g_savedir, 0777);
+    d = opendir(g_dir);
+    if (!d) return;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        char a[400], b[400];
+        FILE *t;
+        if (n < 4 || (strcmp(e->d_name + n - 3, ".fs") && strcmp(e->d_name + n - 3, ".nv"))) continue;
+        snprintf(a, sizeof a, "%s/%s", g_dir, e->d_name);
+        snprintf(b, sizeof b, "%s/%s", g_savedir, e->d_name);
+        if ((t = fopen(b, "rb")) != NULL) { fclose(t); continue; }
+        if (rename(a, b) == 0) moved++;
+    }
+    closedir(d);
+    if (moved) logf_("datos de juegos: %d archivo(s) .fs/.nv movidos a datos_juegos", moved);
+}
+
 static bool env_cb(unsigned cmd, void *data)
 {
     switch (cmd) {
@@ -5186,8 +5231,10 @@ static bool env_cb(unsigned cmd, void *data)
         return false;
     }
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
-    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
         *(const char **)data = g_dir;
+        return true;
+    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:       /* v0.1.9: los .fs / .nv de cada juego van a USRDIR/datos_juegos y no sueltos en USRDIR */
+        *(const char **)data = g_savedir[0] ? g_savedir : g_dir;
         return true;
     case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
         ((struct retro_log_callback *)data)->log = core_log_cb;
@@ -13057,8 +13104,9 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.1.8 (nucleo FB Alpha 2012, local y online; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.2.0 (nucleo FB Alpha 2012, local y online; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
+    savedir_setup();                      /* v0.1.9: carpeta de datos de los juegos */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
     opts_load();                          /* v1.8.2: pantalla y mandos guardados en opciones.txt */
@@ -13272,6 +13320,7 @@ int main(int argc, char **argv)
     g_romcrc = crc32_buf(g_rom, g_romsz);
     snprintf(g_dir, sizeof g_dir, "/tmp");
     if (getenv("NESNET_DIR")) snprintf(g_dir, sizeof g_dir, "%s", getenv("NESNET_DIR"));   /* prueba v1.9.2: carpeta propia (con roms/) por proceso */
+    if (getenv("NESNET_DIR")) savedir_setup();                                              /* v0.1.9: (solo pruebas en PC) la carpeta de datos sigue a g_dir */
     core_boot();
 
     if (!strcmp(mode, "local")) {
