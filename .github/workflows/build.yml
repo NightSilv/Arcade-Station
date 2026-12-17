@@ -163,6 +163,14 @@ jobs:
           grep -q "ArcadeStation: las dos pasadas" "$D" || { echo "::error::No se pudo poner el d_m92.cpp parcheado"; exit 1; }
           grep -c "draw_layer_both" "$D"
 
+      - name: Data East (Caveman Ninja...) - medidor de tiempos, no cambia el juego (solo toca d_cninja.cpp)
+        run: |
+          set -e
+          D=fba/svn-current/trunk/src/burn/drv/dataeast/d_cninja.cpp
+          grep -q "ArcadeStation: medidor de tiempos" "$D" || cp d_cninja.cpp "$D"
+          grep -q "ArcadeStation: medidor de tiempos" "$D" || { echo "::error::No se pudo poner el d_cninja.cpp con medidor"; exit 1; }
+          grep -c "as_prof" "$D"
+
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
           # PSL1GHT necesita sus cabeceras (lv2/systime.h, lv2/sysfs.h) en la ruta de includes
