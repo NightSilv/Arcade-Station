@@ -177,7 +177,10 @@ jobs:
           grep -q "deco16_draw_prio_sprite_slow" "$DD/deco16ic.cpp" || { echo "::error::No se pudo poner el deco16ic.cpp parcheado"; exit 1; }
           grep -c "ArcadeStation" "$DD/deco16ic.cpp"
           # no debe quedar ningun resto del medidor en el nucleo
-          ! grep -rl "as_prof" fba/svn-current/trunk/src || { echo "::error::quedan restos del medidor"; exit 1; }
+          # se borran los objetos viejos de estos archivos (la cache puede traer los de la v0.2.0) para que se compilen de nuevo
+          rm -f "$DD/d_cninja.o" "$DD/deco16ic.o" fba/svn-current/trunk/src/burn/drv/irem/d_m92.o
+          # el control de restos del medidor mira solo el codigo fuente (.cpp y .h), no los objetos
+          ! grep -rl --include='*.cpp' --include='*.h' "as_prof" fba/svn-current/trunk/src || { echo "::error::quedan restos del medidor"; exit 1; }
 
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
