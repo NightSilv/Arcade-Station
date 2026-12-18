@@ -159,17 +159,25 @@ jobs:
         run: |
           set -e
           D=fba/svn-current/trunk/src/burn/drv/irem/d_m92.cpp
-          grep -q "ArcadeStation: las dos pasadas" "$D" || cp d_m92.cpp "$D"
+          # v0.2.2: se copia SIEMPRE (la cache de objetos puede traer el d_m92.cpp de la v0.2.0, el que tenia el medidor de tiempos)
+          cp d_m92.cpp "$D"
           grep -q "ArcadeStation: las dos pasadas" "$D" || { echo "::error::No se pudo poner el d_m92.cpp parcheado"; exit 1; }
+          if grep -q "as_prof" "$D"; then echo "::error::d_m92.cpp aun trae el medidor de la v0.2.0"; exit 1; fi
           grep -c "draw_layer_both" "$D"
 
-      - name: Data East (Caveman Ninja...) - medidor de tiempos, no cambia el juego (solo toca d_cninja.cpp)
+      - name: Data East (Caveman Ninja, Tumble Pop...) - dibujo de capas y sprites mas rapido, mismo resultado (solo toca deco16ic.cpp)
         run: |
           set -e
-          D=fba/svn-current/trunk/src/burn/drv/dataeast/d_cninja.cpp
-          grep -q "ArcadeStation: medidor de tiempos" "$D" || cp d_cninja.cpp "$D"
-          grep -q "ArcadeStation: medidor de tiempos" "$D" || { echo "::error::No se pudo poner el d_cninja.cpp con medidor"; exit 1; }
-          grep -c "as_prof" "$D"
+          DD=fba/svn-current/trunk/src/burn/drv/dataeast
+          # d_cninja.cpp vuelve al ORIGINAL de FB Alpha 2012 (la cache de objetos puede traer el de la v0.2.0, con el medidor de tiempos)
+          (cd fba && git checkout -q -- svn-current/trunk/src/burn/drv/dataeast/d_cninja.cpp)
+          if grep -q "as_prof" "$DD/d_cninja.cpp"; then echo "::error::d_cninja.cpp aun trae el medidor de la v0.2.0"; exit 1; fi
+          # deco16ic.cpp: dibujo de capas y sprites mas rapido (siempre se copia)
+          cp deco16ic.cpp "$DD/deco16ic.cpp"
+          grep -q "deco16_draw_prio_sprite_slow" "$DD/deco16ic.cpp" || { echo "::error::No se pudo poner el deco16ic.cpp parcheado"; exit 1; }
+          grep -c "ArcadeStation" "$DD/deco16ic.cpp"
+          # no debe quedar ningun resto del medidor en el nucleo
+          ! grep -rl "as_prof" fba/svn-current/trunk/src || { echo "::error::quedan restos del medidor"; exit 1; }
 
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
