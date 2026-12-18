@@ -2011,24 +2011,9 @@ static void draw_layer_both(INT32 start, INT32 finish, INT32 layer)
 	}
 }
 
-/* ArcadeStation: medidor de tiempos (solo mide; el arreglo as_prof esta definido en d_cninja.cpp). [12]=cuadros emulados, [13]=cuadro completo,
- * [14]=capas (todas las pasadas del cuadro), [15]=paleta+sprites+copia final, [16]=cuadros dibujados. Unidad: ticks del reloj del PPU. */
-extern "C" { extern volatile unsigned long long as_prof[24]; }
-static inline unsigned long long as_tb(void)
-{
-#if defined(__powerpc__) || defined(__PPC__) || defined(__ppc__)
-	unsigned long long t;
-	__asm__ volatile ("mftb %0" : "=r"(t));
-	return t;
-#else
-	return 0;
-#endif
-}
-
 static void DrawLayers(INT32 start, INT32 finish)
 {
    if(!pBurnDraw) return;
-   unsigned long long dl0 = as_tb();
 	memset (RamPrioBitmap + (start * nScreenWidth), 0, nScreenWidth * (finish - start)); // clear priority
 
 	if (~nBurnLayer & 1) memset (pTransDraw + (start * nScreenWidth), 0, nScreenWidth * (finish - start) * sizeof(INT16));
@@ -2041,12 +2026,10 @@ static void DrawLayers(INT32 start, INT32 finish)
 
 	if (nBurnLayer & 2) draw_layer_both(start, finish, 1);
 	if (nBurnLayer & 4) draw_layer_both(start, finish, 0);
-	as_prof[14] += as_tb() - dl0;
 }
 
 static INT32 DrvDraw()
 {
-	unsigned long long dd0 = as_tb();
 	if (bRecalcPalette) {
 		for (INT32 i=0; i<0x800;i++)
 			DrvPalette[i] = CalcCol(i<<1);
@@ -2058,7 +2041,6 @@ static INT32 DrvDraw()
 	if (nBurnLayer & 8) draw_sprites();
 
 	BurnTransferCopy(DrvPalette);
-	as_prof[15] += as_tb() - dd0; as_prof[16]++;
 
 	return 0;
 }
@@ -2140,7 +2122,6 @@ static void scanline_interrupts(INT32 prev, INT32 segment, INT32 scanline)
 
 static INT32 DrvFrame()
 {
-	unsigned long long fr0 = as_tb();
 	if (DrvReset) {
 		DrvDoReset();
 	}
@@ -2200,7 +2181,6 @@ static INT32 DrvFrame()
 	
 	VezClose();
 
-	as_prof[12]++; as_prof[13] += as_tb() - fr0;
 	return 0;
 }
 
