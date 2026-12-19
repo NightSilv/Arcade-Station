@@ -192,6 +192,16 @@ jobs:
           grep -q "DrwBg00" "$PD/d_shadfrce.cpp" || { echo "::error::No se pudo poner el d_shadfrce.cpp parcheado"; exit 1; }
           grep -c "ArcadeStation" "$PD/d_shadfrce.cpp"
 
+      - name: WrestleFest (Technos) - orden de bytes de la PS3 en el dibujo (solo toca d_wwfwfest.cpp)
+        run: |
+          set -e
+          PD=fba/svn-current/trunk/src/burn/drv/pst90s
+          # siempre se copia el archivo del repo y se borra el objeto viejo para que se compile de nuevo
+          cp d_wwfwfest.cpp "$PD/d_wwfwfest.cpp"
+          rm -f "$PD/d_wwfwfest.o"
+          grep -q "DrwBg0" "$PD/d_wwfwfest.cpp" || { echo "::error::No se pudo poner el d_wwfwfest.cpp parcheado"; exit 1; }
+          echo "d_wwfwfest.cpp parcheado puesto"
+
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
           # PSL1GHT necesita sus cabeceras (lv2/systime.h, lv2/sysfs.h) en la ruta de includes
