@@ -202,6 +202,18 @@ jobs:
           grep -q "DrwBg0" "$PD/d_wwfwfest.cpp" || { echo "::error::No se pudo poner el d_wwfwfest.cpp parcheado"; exit 1; }
           echo "d_wwfwfest.cpp parcheado puesto"
 
+      - name: Taito B (Silent Dragon y otros) - orden de bytes de la PS3 en el dibujo (solo toca d_taitob.cpp y tc0180vcu.cpp)
+        run: |
+          set -e
+          TD=fba/svn-current/trunk/src/burn/drv/taito
+          # siempre se copian los archivos del repo y se borran los objetos viejos para que se compilen de nuevo
+          cp d_taitob.cpp "$TD/d_taitob.cpp"
+          cp tc0180vcu.cpp "$TD/tc0180vcu.cpp"
+          rm -f "$TD/d_taitob.o" "$TD/tc0180vcu.o"
+          grep -q "BURN_ENDIAN_SWAP_INT16" "$TD/d_taitob.cpp" || { echo "::error::No se pudo poner el d_taitob.cpp parcheado"; exit 1; }
+          grep -q "BURN_ENDIAN_SWAP_INT16" "$TD/tc0180vcu.cpp" || { echo "::error::No se pudo poner el tc0180vcu.cpp parcheado"; exit 1; }
+          echo "Taito B parcheado puesto"
+
       - name: Compilar nucleo FB Alpha 2012 (solo arcade) con platform=psl1ght
         run: |
           # PSL1GHT necesita sus cabeceras (lv2/systime.h, lv2/sysfs.h) en la ruta de includes
