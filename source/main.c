@@ -29,6 +29,7 @@
 #include <ppu-types.h>
 #include <malloc.h>
 #include <sys/process.h>
+#include <sys/thread.h>
 #include <sys/systime.h>
 #include <io/pad.h>
 #include <rsx/rsx.h>
@@ -46,6 +47,7 @@ SYS_PROCESS_PARAM(1001, 0x100000);
 int closesocket(int s);      /* definida en libnet, pero sin prototipo en las cabeceras */
 #else
 #include <time.h>
+#include <pthread.h>
 #include <signal.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -123,6 +125,9 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 #define UI_OK     0x10
 #define UI_CANCEL 0x20
 #define UI_START  0x40
+#define UI_SQUARE 0x80             /* v0.2.6: visor de capturas */
+#define UI_TRI    0x100
+#define UI_R1     0x200
 
 /* ------------------------------------------------------------------ */
 /* Estado global                                                       */
@@ -4827,6 +4832,9 @@ static uint16_t ui_edges(void)
     if (d->BTN_CROSS)  c |= UI_OK;
     if (d->BTN_CIRCLE) c |= UI_CANCEL;
     if (d->BTN_START)  c |= UI_START;
+    if (d->BTN_SQUARE)   c |= UI_SQUARE;   /* v0.2.6 */
+    if (d->BTN_TRIANGLE) c |= UI_TRI;
+    if (d->BTN_R1)       c |= UI_R1;
     e = c & ~g_ui_prev;
     g_ui_prev = c;
     return e;
@@ -4894,6 +4902,9 @@ static uint16_t ui_edges(void)
     case 'x': return UI_OK;
     case 'o': return UI_CANCEL;
     case 's': return UI_START;
+    case 'q': return UI_SQUARE;
+    case 't': return UI_TRI;
+    case 'b': return UI_R1;
     default:  return 0;
     }
 }
@@ -5825,7 +5836,7 @@ static void png_be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] =
 
 /* Escribe el lienzo 'fb' (256x240) como PNG RGB escalado igual que canvas_blit_cpu (modo mode, ancho de pantalla dw, vertical z).
  * 1 = bien (con el ancho y el alto en outw y outh), 0 = fallo (el archivo parcial se borra) */
-static int shot_write_png(const char *path, const uint32_t *fb, int mode, int dw, int z, int *outw, int *outh)
+static int shot_write_png_stored(const char *path, const uint32_t *fb, int mode, int dw, int z, int *outw, int *outh)
 {
     static const uint8_t sig[8]  = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
     static const uint8_t iend[12] = { 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82 };
@@ -5881,24 +5892,319 @@ static int shot_write_png(const char *path, const uint32_t *fb, int mode, int dw
     return 1;
 }
 
+/* salida del deflate: se junta en un buffer y se escribe en trozos IDAT de hasta 64 KB */
+#define ZW_CHUNK 65536
+typedef struct {
+    FILE    *f;
+    uint8_t  buf[ZW_CHUNK + 16];
+    size_t   n;
+    uint32_t bb;
+    int      bc, ok;
+} ZWriter;
+
+static void zw_flush(ZWriter *z)
+{
+    uint8_t h[8], t[4];
+    uint32_t crc;
+    if (!z->n || !z->ok) { z->n = 0; return; }
+    png_be32(h, (uint32_t)z->n); memcpy(h + 4, "IDAT", 4);
+    crc = png_crc_upd(0xFFFFFFFFu, h + 4, 4);
+    crc = png_crc_upd(crc, z->buf, z->n);
+    png_be32(t, ~crc);
+    if (fwrite(h, 1, 8, z->f) != 8 || fwrite(z->buf, 1, z->n, z->f) != z->n || fwrite(t, 1, 4, z->f) != 4) z->ok = 0;
+    z->n = 0;
+}
+
+static void zw_byte(ZWriter *z, uint8_t b) { z->buf[z->n++] = b; if (z->n >= ZW_CHUNK) zw_flush(z); }
+
+static void zw_bits(ZWriter *z, uint32_t v, int n)           /* n <= 24; bits en orden LSB primero (deflate) */
+{
+    z->bb |= v << z->bc;
+    z->bc += n;
+    while (z->bc >= 8) { zw_byte(z, (uint8_t)z->bb); z->bb >>= 8; z->bc -= 8; }
+}
+
+static uint32_t zw_rev(uint32_t c, int n) { uint32_t r = 0; while (n--) { r = (r << 1) | (c & 1u); c >>= 1; } return r; }
+
+static void zw_sym(ZWriter *z, int s)                         /* codigo fijo de literal/largo (RFC 1951 3.2.6) */
+{
+    if (s < 144)      zw_bits(z, zw_rev(0x30u + (uint32_t)s, 8), 8);
+    else if (s < 256) zw_bits(z, zw_rev(0x190u + (uint32_t)(s - 144), 9), 9);
+    else if (s < 280) zw_bits(z, zw_rev((uint32_t)(s - 256), 7), 7);
+    else              zw_bits(z, zw_rev(0xC0u + (uint32_t)(s - 280), 8), 8);
+}
+
+static const uint16_t zl_base[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+static const uint8_t  zl_ext[29]  = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+static const uint16_t zd_base[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+static const uint8_t  zd_ext[30]  = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+
+static void zw_match(ZWriter *z, int len, int dist)
+{
+    int i = 28, j = 29;
+    while (zl_base[i] > len) i--;
+    zw_sym(z, 257 + i);
+    if (zl_ext[i]) zw_bits(z, (uint32_t)(len - zl_base[i]), zl_ext[i]);
+    while (zd_base[j] > dist) j--;
+    zw_bits(z, zw_rev((uint32_t)j, 5), 5);
+    if (zd_ext[j]) zw_bits(z, (uint32_t)(dist - zd_base[j]), zd_ext[j]);
+}
+
+#define ZH_BITS 15
+#define ZH_SIZE (1 << ZH_BITS)
+#define ZWIN    32768
+static int32_t g_zh_head[ZH_SIZE];
+static int32_t g_zh_prev[ZWIN];
+
+/* comprime d[0..n) como un solo bloque deflate de codigos fijos (sin la cabecera zlib) */
+static void zw_deflate(ZWriter *z, const uint8_t *d, size_t n)
+{
+    size_t i = 0;
+    int k;
+    for (k = 0; k < ZH_SIZE; k++) g_zh_head[k] = -1;
+    zw_bits(z, 1, 1);                                          /* ultimo bloque */
+    zw_bits(z, 1, 2);                                          /* tipo 1 = codigos fijos */
+#define ZH(p) ((((uint32_t)(p)[0] << 10) ^ ((uint32_t)(p)[1] << 5) ^ (uint32_t)(p)[2]) & (ZH_SIZE - 1))
+    while (i < n) {
+        int best = 0, bd = 0;
+        if (i + 3 <= n) {
+            uint32_t h = ZH(d + i);
+            int32_t cand = g_zh_head[h];
+            int chain = 24;
+            size_t maxl = n - i < 258 ? n - i : 258;
+            while (cand >= 0 && i - (size_t)cand <= ZWIN && chain-- > 0) {
+                const uint8_t *a = d + cand, *b = d + i;
+                if (a[best] == b[best] && a[0] == b[0] && a[1] == b[1]) {
+                    size_t l = 2;
+                    while (l < maxl && a[l] == b[l]) l++;
+                    if ((int)l > best) { best = (int)l; bd = (int)(i - (size_t)cand); if (l == maxl) break; }
+                }
+                {
+                    int32_t nx = g_zh_prev[cand & (ZWIN - 1)];
+                    if (nx >= cand) break;                     /* casilla ya reutilizada (fuera de la ventana) */
+                    cand = nx;
+                }
+            }
+            g_zh_prev[i & (ZWIN - 1)] = g_zh_head[h];
+            g_zh_head[h] = (int32_t)i;
+        }
+        if (best >= 3) {
+            size_t e = i + (size_t)best, p;
+            zw_match(z, best, bd);
+            for (p = i + 1; p < e; p++) {
+                if (p + 3 <= n) { uint32_t h = ZH(d + p); g_zh_prev[p & (ZWIN - 1)] = g_zh_head[h]; g_zh_head[h] = (int32_t)p; }
+            }
+            i = e;
+        } else {
+            zw_sym(z, d[i]);
+            i++;
+        }
+    }
+#undef ZH
+    zw_sym(z, 256);                                            /* fin del bloque */
+    if (z->bc > 0) { zw_byte(z, (uint8_t)z->bb); z->bb = 0; z->bc = 0; }
+}
+
+/* Escribe el lienzo 'fb' (256x240) como PNG RGB escalado igual que canvas_blit_cpu (modo mode, ancho de pantalla dw, vertical z).
+ * 1 = bien (con el ancho y el alto en outw y outh), 0 = fallo (el archivo parcial se borra) */
+static int shot_write_png(const char *path, const uint32_t *fb, int mode, int dw, int z, int *outw, int *outh)
+{
+    static const uint8_t sig[8]  = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    static const uint8_t iend[12] = { 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82 };
+    static int cm[COLMAP_MAX];
+    static uint8_t cur[3 * COLMAP_MAX], prv[3 * COLMAP_MAX];
+    int oh = SCR_H * z, ow = screen_out_w(mode, dw, oh, z);
+    int rowb, x, y, k, ok;
+    uint8_t hd[33], tail[4];
+    uint8_t *raw, *p;
+    uint32_t ad_a = 1, ad_b = 0;
+    size_t rn, j;
+    ZWriter *zw;
+    FILE *f;
+    if (z < 1 || ow < 1) return 0;
+    rowb = 3 * ow;
+    rn = (size_t)oh * (size_t)(1 + rowb);
+    raw = (uint8_t *)malloc(rn);
+    zw = (ZWriter *)malloc(sizeof *zw);
+    if (!raw || !zw) { free(raw); free(zw); logf_("AVISO: captura: sin memoria para comprimir; se guarda sin comprimir"); return shot_write_png_stored(path, fb, mode, dw, z, outw, outh); }
+    for (x = 0; x < ow; x++) cm[x] = x * SCR_W / ow;
+    /* 1) filas filtradas: la primera copia de cada fila del juego elige Sub o Arriba (la suma menor); las copias del zoom = Arriba (todo 0) */
+    p = raw;
+    memset(prv, 0, (size_t)rowb);
+    for (y = 0; y < SCR_H; y++) {
+        const uint32_t *src = fb + y * SCR_W;
+        uint8_t *q = cur;
+        unsigned long su = 0, sp = 0;
+        for (x = 0; x < ow; x++) { uint32_t px = src[cm[x]]; *q++ = (uint8_t)(px >> 16); *q++ = (uint8_t)(px >> 8); *q++ = (uint8_t)px; }
+        for (x = 0; x < rowb; x++) {
+            int du = (int8_t)(uint8_t)(cur[x] - (y ? prv[x] : 0)), ds = (int8_t)(uint8_t)(cur[x] - (x >= 3 ? cur[x - 3] : 0));
+            su += (unsigned long)(du < 0 ? -du : du);
+            sp += (unsigned long)(ds < 0 ? -ds : ds);
+        }
+        if (y > 0 && su <= sp) {
+            *p++ = 2;
+            for (x = 0; x < rowb; x++) *p++ = (uint8_t)(cur[x] - prv[x]);
+        } else {
+            *p++ = 1;
+            for (x = 0; x < rowb; x++) *p++ = (uint8_t)(cur[x] - (x >= 3 ? cur[x - 3] : 0));
+        }
+        for (k = 1; k < z; k++) { *p++ = 2; memset(p, 0, (size_t)rowb); p += rowb; }
+        memcpy(prv, cur, (size_t)rowb);
+    }
+    for (j = 0; j < rn; ) {                                    /* Adler-32 de los datos sin comprimir */
+        size_t m = rn - j > 5552 ? 5552 : rn - j, e = j + m;
+        for (; j < e; j++) { ad_a += raw[j]; ad_b += ad_a; }
+        ad_a %= 65521u; ad_b %= 65521u;
+    }
+    f = fopen(path, "wb");
+    if (!f) { free(raw); free(zw); return 0; }
+    memcpy(hd, sig, 8);
+    png_be32(hd + 8, 13); memcpy(hd + 12, "IHDR", 4);
+    png_be32(hd + 16, (uint32_t)ow); png_be32(hd + 20, (uint32_t)oh);
+    hd[24] = 8; hd[25] = 2; hd[26] = 0; hd[27] = 0; hd[28] = 0;                 /* 8 bits, RGB, sin interlace */
+    png_be32(hd + 29, ~png_crc_upd(0xFFFFFFFFu, hd + 12, 17));
+    ok = fwrite(hd, 1, 33, f) == 33;
+    /* 2) zlib: cabecera + deflate + Adler-32, repartido en trozos IDAT */
+    memset(zw, 0, sizeof *zw);
+    zw->f = f; zw->ok = ok;
+    zw_byte(zw, 0x78); zw_byte(zw, 0x01);
+    zw_deflate(zw, raw, rn);
+    png_be32(tail, (ad_b << 16) | ad_a);
+    for (k = 0; k < 4; k++) zw_byte(zw, tail[k]);
+    zw_flush(zw);
+    ok = zw->ok;
+    ok = ok && fwrite(iend, 1, 12, f) == 12;
+    if (fclose(f) != 0) ok = 0;
+    free(raw); free(zw);
+    if (!ok) { remove(path); return 0; }
+    if (outw) *outw = ow;
+    if (outh) *outh = oh;
+    return 1;
+}
+
 static char g_shot_last[48];                  /* ROM de la ultima captura y su ultimo numero (para no revisar desde el 1 cada vez) */
 static int  g_shot_n;
 
-/* Guarda la captura de 'fb'. Devuelve el numero de la captura (1..9999) o 0 si fallo */
-static int shot_take(const uint32_t *fb)
+/* v0.3.6: la captura se guarda en un hilo aparte. El hilo principal solo copia la imagen (256x240, menos de 1 ms) y sigue;
+ * el PNG (filtro + deflate) y la escritura al disco los hace el hilo. Asi el juego no se detiene y en online el otro no espera.
+ * El hilo no toca nada del juego ni de la red, no escribe en el log ni en la pantalla: deja el resultado y el hilo principal
+ * lo anota y avisa (shot_poll, una vez por cuadro). Solo hay una captura en curso a la vez. */
+static uint32_t g_shotj_fb[SCR_W * SCR_H];    /* copia de la imagen para el hilo */
+static char     g_shotj_base[48];             /* nombre de la ROM ya limpio */
+static int      g_shotj_mode, g_shotj_dw, g_shotj_z;
+static int      g_shotj_busy;                 /* 1 = hay un hilo trabajando (solo lo cambia el hilo principal) */
+static volatile int g_shotj_done;             /* lo pone el hilo al terminar */
+static int      g_shotj_n, g_shotj_w, g_shotj_h;   /* resultado: numero (0 = fallo), ancho y alto */
+static uint32_t g_shotj_t0, g_shotj_ms;       /* inicio y duracion del guardado */
+static unsigned long long g_shotj_pause_us;   /* lo que se detuvo el hilo principal (copia + crear el hilo) */
+static char     g_shotj_msg[520];             /* aviso de error del hilo (vacio = bien) */
+
+/* trabajo del hilo: numero libre, PNG temporal, renombrar. Usa solo las copias de arriba. */
+static void shot_job(void)
 {
-    char dir[320], base[48], path[420], tmp[440];
-    int dw = 1280, dh = 720, z = 3, mode, n, w = 0, h = 0, k = 0;
-    uint32_t t0 = now_ms();
+    char dir[320], path[420], tmp[440];
+    int n, w = 0, h = 0;
+    g_shotj_msg[0] = 0;
+    g_shotj_n = 0;
+    snprintf(dir, sizeof dir, "%s/screenshots", g_dir);
+    mkdir(dir, 0777);
+    if (strcmp(g_shotj_base, g_shot_last)) { snprintf(g_shot_last, sizeof g_shot_last, "%s", g_shotj_base); g_shot_n = 0; }
+    for (n = g_shot_n + 1; n < 10000; n++) {
+        snprintf(path, sizeof path, "%s/%s_%04d.png", dir, g_shotj_base, n);
+        if (!kt_exists(path)) break;
+    }
+    if (n >= 10000) { snprintf(g_shotj_msg, sizeof g_shotj_msg, "AVISO: captura: ya hay 9999 capturas de este juego"); goto fin; }
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!shot_write_png(tmp, g_shotj_fb, g_shotj_mode, g_shotj_dw, g_shotj_z, &w, &h)) {
+        snprintf(g_shotj_msg, sizeof g_shotj_msg, "AVISO: captura: no pude escribir %s (errno=%d)", tmp, errno); goto fin;
+    }
+    remove(path);
+    if (rename(tmp, path) != 0) { snprintf(g_shotj_msg, sizeof g_shotj_msg, "AVISO: captura: no pude renombrar (queda %s)", tmp); goto fin; }
+    g_shot_n = n;
+    g_shotj_n = n; g_shotj_w = w; g_shotj_h = h;
+    snprintf(g_shotj_msg, sizeof g_shotj_msg, "%s", path);
+fin:
+    g_shotj_ms = now_ms() - g_shotj_t0;
+}
+
+#ifdef NESNET_PS3
+static sys_ppu_thread_t g_shotj_tid;
+static void shot_thread(void *a)
+{
+    (void)a;
+    shot_job();
+    __sync_synchronize();                     /* el resultado queda escrito antes de avisar */
+    g_shotj_done = 1;
+    sysThreadExit(0);
+}
+/* prioridad 1500: menos que el hilo principal (1000), para no quitarle tiempo al juego; la PS3 tiene 2 hilos de hardware */
+static int shot_thread_start(void) { return sysThreadCreate(&g_shotj_tid, shot_thread, NULL, 1500, 0x20000, THREAD_JOINABLE, (char *)"captura") == 0; }
+static void shot_thread_join(void) { u64 r = 0; sysThreadJoin(g_shotj_tid, &r); }
+#else
+static pthread_t g_shotj_tid;
+static void *shot_thread(void *a)
+{
+    (void)a;
+    { const char *e = getenv("NESNET_SHOTSLOW"); if (e) usleep((useconds_t)atoi(e) * 1000u); }   /* prueba: hilo lento a proposito */
+    shot_job();
+    __sync_synchronize();
+    g_shotj_done = 1;
+    return NULL;
+}
+static int shot_thread_start(void) { if (getenv("NESNET_SHOTNOTHREAD")) return 0; return pthread_create(&g_shotj_tid, NULL, shot_thread, NULL) == 0; }
+static void shot_thread_join(void) { pthread_join(g_shotj_tid, NULL); }
+#endif
+
+/* anota en el log y avisa en pantalla el resultado de la ultima captura */
+static void shot_report(void)
+{
+    char tb[48];
+    if (g_shotj_n > 0) {
+        logf_("captura: guardada %s (%dx%d, pantalla=%s) en %u ms en segundo plano; el juego se detuvo %u us",
+              g_shotj_msg, g_shotj_w, g_shotj_h, screen_names[g_shotj_mode], (unsigned)g_shotj_ms, (unsigned)g_shotj_pause_us);
+        snprintf(tb, sizeof tb, "CAPTURA GUARDADA %04d", g_shotj_n);
+    } else {
+        logf_("%s", g_shotj_msg[0] ? g_shotj_msg : "AVISO: captura: fallo");
+        snprintf(tb, sizeof tb, "NO SE PUDO GUARDAR LA CAPTURA");
+    }
+    toast(tb);
+}
+
+/* una vez por cuadro: si el hilo ya termino, lo recoge y avisa */
+static void shot_poll(void)
+{
+    if (!g_shotj_busy || !g_shotj_done) return;
+    __sync_synchronize();
+    shot_thread_join();
+    g_shotj_busy = 0;
+    shot_report();
+}
+
+/* espera a que termine la captura en curso (al salir de la partida, para que el visor la vea entera) */
+static void shot_wait(void)
+{
+    if (!g_shotj_busy) return;
+    shot_thread_join();
+    __sync_synchronize();
+    g_shotj_busy = 0;
+    shot_report();
+}
+
+/* Toma la captura de la imagen del juego (g_fb, todavia sin textos): copia y la guarda el hilo */
+static void shot_do(void)
+{
+    int dw = 1280, dh = 720, z = 3, k = 0;
     size_t len, dot, j;
-    logf_("captura: 1 inicio");
+    unsigned long long u0 = now_us();
+    if (g_shotj_busy) {                       /* todavia se guarda la anterior (L2 muy seguido): esta no se toma */
+        logf_("captura: L2 ignorado, todavia se guarda la anterior");
+        toast("ESPERA: GUARDANDO LA CAPTURA ANTERIOR");
+        return;
+    }
     shot_geometry(&dw, &dh, &z);
     (void)dh;
-    mode = g_cfg.render ? g_screen : 0;       /* con el dibujo por GPU la pantalla siempre es ORIGINAL */
-    snprintf(dir, sizeof dir, "%s/screenshots", g_dir);
-    logf_("captura: 2 carpeta %s", dir);
-    mkdir(dir, 0777);
-    logf_("captura: 3 carpeta lista");
+    g_shotj_mode = g_cfg.render ? g_screen : 0;   /* con el dibujo por GPU la pantalla siempre es ORIGINAL */
+    g_shotj_dw = dw; g_shotj_z = z;
     /* nombre: la ROM sin extension; solo letras, numeros, - y _ (lo demas pasa a _) */
     len = strlen(g_rom_name);
     dot = len;
@@ -5906,36 +6212,36 @@ static int shot_take(const uint32_t *fb)
     if (dot == 0) dot = len;
     for (j = 0; j < dot && k < 40; j++) {
         char c = g_rom_name[j];
-        base[k++] = (char)(((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_') ? c : '_');
+        g_shotj_base[k++] = (char)(((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_') ? c : '_');
     }
-    base[k] = 0;
-    if (!base[0]) snprintf(base, sizeof base, "captura");
-    if (strcmp(base, g_shot_last)) { snprintf(g_shot_last, sizeof g_shot_last, "%s", base); g_shot_n = 0; }
-    for (n = g_shot_n + 1; n < 10000; n++) {
-        snprintf(path, sizeof path, "%s/%s_%04d.png", dir, base, n);
-        if (!kt_exists(path)) break;
+    g_shotj_base[k] = 0;
+    if (!g_shotj_base[0]) snprintf(g_shotj_base, sizeof g_shotj_base, "captura");
+    memcpy(g_shotj_fb, g_fb, sizeof g_shotj_fb);
+    (void)png_crc_upd(0, NULL, 0);            /* la tabla del CRC se arma aqui, no en el hilo */
+    g_shotj_t0 = now_ms();
+    g_shotj_done = 0;
+    __sync_synchronize();
+    if (shot_thread_start()) {
+        g_shotj_busy = 1;
+        g_shotj_pause_us = now_us() - u0;
+    } else {                                  /* sin hilo: se guarda aqui mismo, como antes */
+        logf_("AVISO: captura: no pude crear el hilo; se guarda sin hilo (el juego se detiene un momento)");
+        shot_job();
+        g_shotj_pause_us = now_us() - u0;
+        shot_report();
     }
-    if (n >= 10000) { logf_("AVISO: captura: ya hay 9999 capturas de este juego"); return 0; }
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    logf_("captura: 4 escribiendo %s", tmp);
-    if (!shot_write_png(tmp, fb, mode, dw, z, &w, &h)) { logf_("AVISO: captura: no pude escribir %s (errno=%d)", tmp, errno); return 0; }
-    logf_("captura: 5 renombrando");
-    remove(path);
-    if (rename(tmp, path) != 0) { logf_("AVISO: captura: no pude renombrar (queda %s)", tmp); return 0; }
-    g_shot_n = n;
-    logf_("captura: guardada %s (%dx%d, pantalla=%s) en %u ms", path, w, h, screen_names[mode], (unsigned)(now_ms() - t0));
-    return n;
 }
 
-/* Toma la captura de la imagen del juego (g_fb, todavia sin textos) y avisa en pantalla */
-static void shot_do(void)
+#ifdef NESNET_HOST
+/* pruebas: captura sincrona (sin hilo) de una imagen dada; devuelve el numero o 0 */
+static int shot_take(const uint32_t *fb)
 {
-    char tb[48];
-    int n = shot_take(g_fb);
-    if (n > 0) snprintf(tb, sizeof tb, "CAPTURA GUARDADA %04d", n);
-    else snprintf(tb, sizeof tb, "NO SE PUDO GUARDAR LA CAPTURA");
-    toast(tb);
+    memcpy(g_fb, fb, sizeof g_fb);
+    setenv("NESNET_SHOTNOTHREAD", "1", 1);
+    shot_do();
+    return g_shotj_n;
 }
+#endif
 
 static void step_frame(uint16_t p1, uint16_t p2)
 {
@@ -7575,6 +7881,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
         }
         skip_now = role != -2 ? skip_decide() : 0;
         step_frame(p1, p2);
+        shot_poll();                                                     /* v0.2.6: recoge la captura que se guardaba en el hilo */
         if (g_shot_req && g_vid_fresh) { g_shot_req = 0; shot_do(); }   /* v1.9.6: captura limpia: g_fb todavia no tiene textos */
 
         mine_f[frame % RING] = frame;
@@ -7601,6 +7908,7 @@ static int session_loop(int role, int D, uint32_t maxframes)
         if (role == -1 && (frame % 300) == 0) sram_save(0);      /* v1.9: guardado de bateria cada ~5 s si cambio (solo SOLO) */
     }
 out:
+    shot_wait();                            /* v0.2.6: termina de guardar la captura en curso antes de volver a los menus */
     core_skip_draw(0); g_fs_prev = 0; g_debt = 0; g_skip_run = 0;
     logf_("partida online terminada: %u cuadros, desyncs=%d (primero en %d, ultimo en %d)", (unsigned)g_frames_done, g_desyncs, g_first_desync == NO_FRAME ? -1 : (int)g_first_desync, g_desyncs ? (int)g_last_desync : -1);
     g_ingame = 0;                           /* v1.9.3: al salir de la partida, los menus vuelven a MENU_SCREEN */
@@ -7824,6 +8132,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
         g_vid_fresh = 0;
         skip_now = role != -2 ? skip_decide() : 0;
         step_frame4(p1, p2, p3, p4);
+        shot_poll();                                                     /* v0.2.6: recoge la captura que se guardaba en el hilo */
         if (g_shot_req && g_vid_fresh) { g_shot_req = 0; shot_do(); }   /* v1.9.6: captura limpia */
 
         mine_f[frame % RING] = frame;
@@ -7849,6 +8158,7 @@ static int session_loop4(int role, int D, uint32_t maxframes)
         g_frames_done = frame;
     }
 out:
+    shot_wait();                            /* v0.2.6: termina de guardar la captura en curso antes de volver a los menus */
     core_skip_draw(0); g_fs_prev = 0; g_debt = 0; g_skip_run = 0;
     logf_("partida online terminada: %u cuadros, desyncs=%d (primero en %d, ultimo en %d)", (unsigned)g_frames_done, g_desyncs, g_first_desync == NO_FRAME ? -1 : (int)g_first_desync, g_desyncs ? (int)g_last_desync : -1);
     g_ingame = 0;                           /* v1.9.3: al salir de la partida, los menus vuelven a MENU_SCREEN */
@@ -8271,6 +8581,7 @@ static uint32_t cv_pixel(const uint8_t *row, int x, const CvFmt *f, uint32_t bg)
 
 /* Decodifica un PNG en memoria. Devuelve 0 = bien (*px = malloc de w*h ARGB opacos sobre "bg"; hay que liberarlo con free).
  * 1 = no es PNG, 2 = demasiado grande, 3 = formato no soportado, 4 = archivo danado, 5 = sin memoria */
+static int g_cv_maxdim = CV_MAXDIM;          /* v0.2.6: el visor de capturas lo sube a 2048 mientras decodifica */
 static int cv_png_decode(const uint8_t *f, size_t fn, uint32_t bg, uint32_t **px, int *ow, int *oh)
 {
     static const int XO[7] = { 0, 4, 0, 2, 0, 1, 0 }, YO[7] = { 0, 0, 4, 0, 2, 0, 1 };
@@ -8313,7 +8624,7 @@ static int cv_png_decode(const uint8_t *f, size_t fn, uint32_t bg, uint32_t **px
         pos += 12 + (size_t)len;
     }
     if (!have_ihdr || zlen < 6) return 4;
-    if (w < 1 || h < 1 || w > CV_MAXDIM || h > CV_MAXDIM) return 2;
+    if (w < 1 || h < 1 || w > (uint32_t)g_cv_maxdim || h > (uint32_t)g_cv_maxdim) return 2;
     switch (fm.ct) {
     case 0: if (fm.depth != 1 && fm.depth != 2 && fm.depth != 4 && fm.depth != 8 && fm.depth != 16) return 3; channels = 1; break;
     case 2: if (fm.depth != 8 && fm.depth != 16) return 3; channels = 3; break;
@@ -8808,6 +9119,11 @@ static void sm_tile_icon(int kind, int cx, int cy, int s, uint32_t col)
             hr_rect(cx - SC(48) - h, cy - SC(36) - h, cx + SC(48) + h, cy - SC(36) + th + h, c, a); hr_rect(cx - SC(48) - h, cy + SC(36) - th - h, cx + SC(48) + h, cy + SC(36) + h, c, a);
             hr_rect(cx - SC(48) - h, cy - SC(36) - h, cx - SC(48) + th + h, cy + SC(36) + h, c, a); hr_rect(cx + SC(48) - th - h, cy - SC(36) - h, cx + SC(48) + h, cy + SC(36) + h, c, a);
             hr_rect(cx - SC(48) - h, cy - th / 2 - h, cx + SC(48) + h, cy + th / 2 + 1 + h, c, a / 2 + 10); hr_rect(cx - th / 2 - h, cy - SC(36) - h, cx + th / 2 + 1 + h, cy + SC(36) + h, c, a / 2 + 10);
+        } else if (kind == 11) {               /* camara: cuerpo, visor arriba y lente */
+            hr_rect(cx - SC(50) - h, cy - SC(26) - h, cx + SC(50) + h, cy - SC(26) + th + h, c, a); hr_rect(cx - SC(50) - h, cy + SC(34) - th - h, cx + SC(50) + h, cy + SC(34) + h, c, a);
+            hr_rect(cx - SC(50) - h, cy - SC(26) - h, cx - SC(50) + th + h, cy + SC(34) + h, c, a); hr_rect(cx + SC(50) - th - h, cy - SC(26) - h, cx + SC(50) + h, cy + SC(34) + h, c, a);
+            hr_rect(cx - SC(22) - h, cy - SC(40) - h, cx + SC(22) + h, cy - SC(26) + h, c, a / 2 + 10);
+            hr_ellipse(cx, cy + SC(4), SC(19), SC(19), th, c, a);
         } else {                               /* encendido: arco abierto arriba + barra */
             int k;
             for (k = 0; k < 54; k++) {
@@ -12339,12 +12655,476 @@ static void ui_opt_image(void)
     logf_("opciones: imagen = %d%% %+d %+d", g_img_size, g_img_dx, g_img_dy);
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.2.6: visor de capturas (OPCIONES > CAPTURAS): lista + vista previa, ver en grande, marcar, borrar y copiar al USB */
+/* Solo es local (archivos de USRDIR/screenshots): no toca la red ni el juego. Portado de NesNet v2.2.                 */
+/* ------------------------------------------------------------------ */
+#define SH_MAX   1000
+#define SH_PW    432                          /* vista previa 16:9 */
+#define SH_PH    243
+static char     g_sh_names[SH_MAX][64];
+static int      g_sh_n;
+static uint32_t g_sh_pix[SH_PW * SH_PH];
+static int      g_sh_pw, g_sh_ph, g_sh_iw, g_sh_ih, g_sh_state;   /* estado: 0 sin cargar, 1 lista, 3 fallo */
+static long     g_sh_kb;
+static const char *g_sh_err = "";
+static char     g_sh_mark[SH_MAX];            /* 1 = captura marcada (R1) */
+static int sh_nmarks(void) { int i, n = 0; for (i = 0; i < g_sh_n; i++) if (g_sh_mark[i]) n++; return n; }
+static int sh_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+static void shots_scan(void)
+{
+    char path[320];
+    DIR *d;
+    struct dirent *e;
+    g_sh_n = 0;
+    memset(g_sh_mark, 0, sizeof g_sh_mark);
+    snprintf(path, sizeof path, "%s/screenshots", g_dir);
+    d = opendir(path);
+    if (!d) return;
+    while ((e = readdir(d)) != NULL && g_sh_n < SH_MAX) {
+        size_t n = strlen(e->d_name);
+        if (n > 4 && n < sizeof g_sh_names[0] && e->d_name[n - 4] == '.' && cv_ceq(e->d_name + n - 3, "png", 3)) { memcpy(g_sh_names[g_sh_n], e->d_name, n + 1); g_sh_n++; }
+    }
+    closedir(d);
+    qsort(g_sh_names, (size_t)g_sh_n, sizeof g_sh_names[0], sh_cmp);
+    logf_("capturas: %d archivos .png en %s", g_sh_n, path);
+}
+
+/* nombre para mostrar: sin ".png" */
+static void sh_title(char *dst, size_t cap, const char *name)
+{
+    size_t n = strlen(name);
+    if (n > 4) n -= 4;
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, name, n);
+    dst[n] = 0;
+}
+
+/* escala src (sw x sh) para que quepa en mw x mh sin deformar (promedio de cada bloque); escribe en dst con ancho de fila 'pitch' */
+static void sh_box_fit(const uint32_t *src, int sw, int sh, int mw, int mh, uint32_t *dst, int pitch, int *ow, int *oh)
+{
+    int dw, dh, dx, dy;
+    if (sw <= mw && sh <= mh) { dw = sw; dh = sh; }
+    else if ((int64_t)sw * mh > (int64_t)sh * mw) { dw = mw; dh = (int)((int64_t)sh * mw / sw); }
+    else { dh = mh; dw = (int)((int64_t)sw * mh / sh); }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    for (dy = 0; dy < dh; dy++) {
+        int y0 = (int)((int64_t)dy * sh / dh), y1 = (int)((int64_t)(dy + 1) * sh / dh);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > sh) y1 = sh;
+        for (dx = 0; dx < dw; dx++) {
+            int x0 = (int)((int64_t)dx * sw / dw), x1 = (int)((int64_t)(dx + 1) * sw / dw), xx, yy;
+            uint32_t r = 0, g = 0, b = 0, cnt;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > sw) x1 = sw;
+            for (yy = y0; yy < y1; yy++)
+                for (xx = x0; xx < x1; xx++) {
+                    uint32_t p = src[(size_t)yy * sw + xx];
+                    r += (p >> 16) & 255; g += (p >> 8) & 255; b += p & 255;
+                }
+            cnt = (uint32_t)((y1 - y0) * (x1 - x0));
+            dst[(size_t)dy * pitch + dx] = 0xFF000000u | ((r / cnt) << 16) | ((g / cnt) << 8) | (b / cnt);
+        }
+    }
+    *ow = dw; *oh = dh;
+}
+
+/* lee y decodifica la captura i (NULL = bien; *pix con malloc) */
+static const char *shots_decode(int i, uint32_t **pix, int *w, int *h, long *kb)
+{
+    char path[420];
+    uint8_t *buf = NULL;
+    size_t bs = 0;
+    int rc;
+    *pix = NULL;
+    snprintf(path, sizeof path, "%s/screenshots/%s", g_dir, g_sh_names[i]);
+    if (!read_whole_file(path, &buf, &bs)) return "No pude leer el archivo";
+    if (kb) *kb = (long)((bs + 1023) / 1024);
+    if (bs > 16u * 1024u * 1024u) { free(buf); return "Archivo muy grande"; }
+    g_cv_maxdim = 2048;                       /* las capturas llegan a 1920x1080 (las caratulas siguen con 1024) */
+    rc = cv_png_decode(buf, bs, 0xFF000000u, pix, w, h);
+    g_cv_maxdim = CV_MAXDIM;
+    free(buf);
+    if (rc == 0) return NULL;
+    free(*pix); *pix = NULL;
+    logf_("capturas: %s no se pudo leer (codigo %d)", path, rc);
+    return rc == 2 ? "PNG muy grande" : rc == 3 ? "PNG no compatible" : rc == 5 ? "Sin memoria" : "PNG inválido";
+}
+
+static void shots_preview(int i)
+{
+    uint32_t *pix = NULL;
+    int w = 0, h = 0;
+    g_sh_kb = 0;
+    g_sh_err = shots_decode(i, &pix, &w, &h, &g_sh_kb);
+    if (g_sh_err) { g_sh_state = 3; return; }
+    sh_box_fit(pix, w, h, SH_PW, SH_PH, g_sh_pix, SH_PW, &g_sh_pw, &g_sh_ph);
+    g_sh_iw = w; g_sh_ih = h;
+    free(pix);
+    g_sh_state = 1;
+}
+
+/* primer USB conectado (/dev_usb000 a /dev_usb007). En PC (pruebas) la carpeta NESNET_USBROOT. */
+static int usb_find(char *out, size_t cap)
+{
+#ifdef NESNET_HOST
+    const char *e = getenv("NESNET_USBROOT");
+    DIR *d;
+    if (!e) return 0;
+    d = opendir(e);
+    if (!d) return 0;
+    closedir(d);
+    snprintf(out, cap, "%s", e);
+    return 1;
+#else
+    int k;
+    for (k = 0; k < 8; k++) {
+        char p[32];
+        DIR *d;
+        snprintf(p, sizeof p, "/dev_usb%03d", k);
+        d = opendir(p);
+        if (d) { closedir(d); snprintf(out, cap, "%s", p); return 1; }
+    }
+    return 0;
+#endif
+}
+
+static int copy_file(const char *src, const char *dst)
+{
+    static uint8_t b[65536];
+    FILE *fi = fopen(src, "rb"), *fo;
+    size_t n;
+    int ok = 1;
+    if (!fi) return 0;
+    fo = fopen(dst, "wb");
+    if (!fo) { fclose(fi); return 0; }
+    while ((n = fread(b, 1, sizeof b, fi)) > 0) if (fwrite(b, 1, n, fo) != n) { ok = 0; break; }
+    if (ferror(fi)) ok = 0;
+    fclose(fi);
+    if (fclose(fo) != 0) ok = 0;
+    if (!ok) remove(dst);
+    return ok;
+}
+
+/* copia las capturas MARCADAS (o todas, si no hay ninguna marcada) a <USB>/ArcadeStation/screenshots. Escribe el resultado en l1/l2. */
+static void shots_to_usb(char *l1, char *l2, size_t cap)
+{
+    char usb[300], dir[360], src[420], dst[460], t[64];
+    int i, k = 0, total, ok = 0, bad = 0, only = sh_nmarks() > 0;
+    total = only ? sh_nmarks() : g_sh_n;
+    if (g_sh_n == 0) { snprintf(l1, cap, "NO HAY CAPTURAS PARA COPIAR"); l2[0] = 0; return; }
+    if (!usb_find(usb, sizeof usb)) { snprintf(l1, cap, "NO ENCONTRÉ NINGÚN USB"); snprintf(l2, cap, "Conecta un USB (FAT32) y reintenta."); return; }
+    snprintf(dir, sizeof dir, "%s/ArcadeStation", usb);
+    mkdir(dir, 0777);
+    snprintf(dir, sizeof dir, "%s/ArcadeStation/screenshots", usb);
+    mkdir(dir, 0777);
+    logf_("capturas: copiando %d (%s) al USB %s", total, only ? "marcadas" : "todas", dir);
+    for (i = 0; i < g_sh_n && g_running; i++) {
+        if (only && !g_sh_mark[i]) continue;
+        pump();
+        k++;
+        snprintf(t, sizeof t, "%d / %d", k, total);
+        ui_show("COPIANDO AL USB...", t, g_sh_names[i]);
+        snprintf(src, sizeof src, "%s/screenshots/%s", g_dir, g_sh_names[i]);
+        snprintf(dst, sizeof dst, "%s/%s", dir, g_sh_names[i]);
+        if (copy_file(src, dst)) ok++; else { bad++; logf_("AVISO: capturas: no pude copiar %s a %s (errno=%d)", src, dst, errno); }
+    }
+    logf_("capturas: USB: %d copiadas, %d fallaron", ok, bad);
+    if (bad == 0) snprintf(l1, cap, "%d CAPTURA%s COPIADA%s AL USB", ok, ok == 1 ? "" : "S", ok == 1 ? "" : "S");
+    else snprintf(l1, cap, "COPIADAS %d, FALLARON %d", ok, bad);
+    snprintf(l2, cap, "%s/ArcadeStation/screenshots", usb + (usb[0] == '/' ? 1 : 0));
+}
+
+static int g_sh_nobtn;                        /* 1 = hay una ventana encima: sus botones reemplazan a los de abajo */
+static int g_sh_deln;                         /* cuantas capturas se van a borrar */
+
+/* visto de "marcada" (disco verde con palomita) */
+static void hr_check(int cx, int cy)
+{
+    int i;
+    hr_disc(cx, cy, 14, HC_WHITE);
+    hr_disc(cx, cy, 12, HC_GREEN);
+    for (i = 0; i <= 5; i++) hr_rect(cx - 7 + i, cy + i - 1, cx - 7 + i + 3, cy + i + 2, 0xFF08341Cu, 256);
+    for (i = 0; i <= 10; i++) hr_rect(cx - 2 + i, cy + 4 - i, cx - 2 + i + 3, cy + 7 - i, 0xFF08341Cu, 256);
+}
+
+/* pie con botones: btn >= 0 = simbolo del mando (X, O, cuadrado, triangulo, R1...); btn < 0 = insignia con texto */
+typedef struct { int btn; const char *b; const char *t; } SHint;
+static int sh_hw(const SHint *h) { int tw = hr_tw(h->b ? h->b : "", FS_S); return h->btn >= 0 ? hr_psbtn_w(h->btn) : (tw > 20 ? tw + 24 : 34); }
+static void sh_hints(const SHint *h, int n)
+{
+    int i, total = 0, x, y = 668;
+    for (i = 0; i < n; i++) total += sh_hw(&h[i]) + 10 + hr_tw(h[i].t, FS_S);
+    total += 44 * (n - 1);
+    x = (HR_W - total) / 2;
+    for (i = 0; i < n; i++) {
+        int bw = h[i].btn >= 0 ? hr_psbtn(x, y, h[i].btn) : hr_badge(x, y, h[i].b, HC_BG);
+        x += bw + 10;
+        x += hr_text(x, y + 25, h[i].t, FS_S, HC_DIM, 2) + 44;
+    }
+}
+
+static void hr_shots_btns(int full)
+{
+    static const SHint hf[5] = { { -1, "<>", "OTRA" }, { PB_R1, NULL, "MARCAR" }, { PB_SQUARE, NULL, "BORRAR" }, { PB_TRIANGLE, NULL, "COPIAR USB" }, { PB_CIRCLE, NULL, "VOLVER" } };
+    static const SHint hl[5] = { { PB_CROSS, NULL, "VER" }, { PB_R1, NULL, "MARCAR" }, { PB_SQUARE, NULL, "BORRAR" }, { PB_TRIANGLE, NULL, "COPIAR USB" }, { PB_CIRCLE, NULL, "VOLVER" } };
+    if (g_sh_nobtn) return;
+    if (full) sh_hints(hf, 5); else sh_hints(hl, 5);
+}
+
+/* ventana encima de lo que ya hay en g_hr: confirmar borrado (kind 1) o mensaje (kind 2) */
+static void hr_shots_popup(int kind, const char *a, const char *b)
+{
+    char fit[120], nm[64], q[80];
+    hr_rect(0, 0, HR_W, HR_H, 0xFF000000u, 150);
+    hr_rect(310, 230, 970, 500, 0xFF060B1Eu, 256);              /* fondo opaco: no se mezcla con la lista */
+    hr_panel(310, 230, 970, 500);
+    if (kind == 1) {
+        static const SHint hc[2] = { { PB_CROSS, NULL, "SÍ, BORRAR" }, { PB_CIRCLE, NULL, "NO" } };
+        if (g_sh_deln > 1) snprintf(q, sizeof q, "¿Borrar las %d marcadas?", g_sh_deln);
+        else snprintf(q, sizeof q, "¿Borrar esta captura?");
+        hr_textc(640, 300, q, FS_L, HC_WHITE);
+        sh_title(nm, sizeof nm, a);
+        if (g_sh_deln > 1) snprintf(nm, sizeof nm, "%d capturas", g_sh_deln);
+        fit_px(fit, sizeof fit, nm, 600, FS_M);
+        hr_textc(640, 360, fit, FS_M, HC_YEL);
+        hr_textc(640, 420, "No se puede deshacer", FS_S, HC_AMBER);
+        sh_hints(hc, 2);
+    } else {
+        static const SHint hk[1] = { { PB_CROSS, NULL, "ACEPTAR" } };
+        fit_px(fit, sizeof fit, a, 620, FS_M);
+        hr_textc(640, 330, fit, FS_M, HC_WHITE);
+        if (b && b[0]) { fit_px(fit, sizeof fit, b, 620, FS_S); hr_textc(640, 394, fit, FS_S, HC_YEL); }
+        sh_hints(hk, 1);
+    }
+}
+
+static void hr_shots_draw(int sel, int top, int vis)
+{
+    int i, ax = 680 + (530 - SH_PW) / 2, ay = 236, cx = 945;
+    char sub[96], t[160], fit[160], nm[64];
+    snprintf(sub, sizeof sub, "CAPTURAS  ·  se toman con L2 en partida");
+    hr_head(sub);
+    if (g_sh_n == 0) {
+        static const SHint h0[1] = { { PB_CIRCLE, NULL, "VOLVER" } };
+        hr_panel(70, 210, 1210, 480);
+        hr_text(110, 290, "TODAVÍA NO HAY CAPTURAS", FS_L, HC_WHITE, 2);
+        hr_text(110, 350, "Aprieta L2 en el mando 1 mientras juegas para tomar una.", FS_M, HC_DIM, 2);
+        hr_text(110, 400, "Se guardan en USRDIR/screenshots", FS_M, HC_YEL, 2);
+        if (!g_sh_nobtn) sh_hints(h0, 1);
+        return;
+    }
+    { int nmk = sh_nmarks();
+      if (nmk > 0) snprintf(t, sizeof t, "%d / %d  ·  %d MARCADA%s", sel + 1, g_sh_n, nmk, nmk == 1 ? "" : "S");
+      else snprintf(t, sizeof t, "%d / %d", sel + 1, g_sh_n); }
+    hr_text(1210 - hr_tw(t, FS_L), 172, t, FS_L, HC_DIM, 2);
+    hr_panel(70, 210, 650, 650);
+    for (i = 0; i < vis && top + i < g_sh_n; i++) {
+        int k = top + i, yy = 226 + i * 52;
+        sh_title(nm, sizeof nm, g_sh_names[k]);
+        fit_px(fit, sizeof fit, nm, 430, FS_M);
+        if (k == sel) {
+            hr_rect(86, yy, 634, yy + 44, HC_RED, 256);
+            hr_tri(100, yy + 22, 22);
+            hr_text(132, yy + 31, fit, FS_M, HC_WHITE, 2);
+        } else hr_text(132, yy + 31, fit, FS_M, HC_DIM, 2);
+        if (g_sh_mark[k]) hr_check(600, yy + 22);
+    }
+    if (top > 0) hr_arrow(620, 222, 1);
+    if (top + vis < g_sh_n) hr_arrow(620, 636, 0);
+    hr_panel(680, 210, 1210, 650);
+    hr_rect(ax, ay, ax + SH_PW, ay + SH_PH, 0xFF000000u, 256);
+    if (g_sh_state == 1) {
+        int px = ax + (SH_PW - g_sh_pw) / 2, py = ay + (SH_PH - g_sh_ph) / 2, yy;
+        for (yy = 0; yy < g_sh_ph; yy++) memcpy(&g_hr[(py + yy) * HR_W + px], &g_sh_pix[yy * SH_PW], (size_t)g_sh_pw * 4);
+    } else if (g_sh_state == 3) {
+        hr_textc(cx, ay + SH_PH / 2 - 4, "NO PUDE MOSTRARLA", FS_M, HC_AMBER);
+        hr_textc(cx, ay + SH_PH / 2 + 32, g_sh_err, FS_S, HC_DIM);
+    } else hr_textc(cx, ay + SH_PH / 2 + 8, "...", FS_M, HC_DIM);
+    sh_title(nm, sizeof nm, g_sh_names[sel]);
+    fit_px(fit, sizeof fit, nm, 490, FS_M);
+    hr_textc(cx, ay + SH_PH + 52, fit, FS_M, HC_WHITE);
+    if (g_sh_state == 1) {
+        snprintf(t, sizeof t, "%d x %d  ·  %ld KB", g_sh_iw, g_sh_ih, g_sh_kb);
+        hr_textc(cx, ay + SH_PH + 92, t, FS_S, HC_DIM);
+    }
+    if (g_sh_mark[sel]) hr_textc(cx, ay + SH_PH + 140, "MARCADA", FS_M, HC_GREEN);
+    hr_shots_btns(0);
+}
+
+/* pantalla completa: la captura tal cual (si no cabe en 1280x720, reducida) */
+static uint32_t *g_sh_full;
+static int g_sh_fw, g_sh_fh;
+static const char *g_sh_ferr;
+
+static void shots_full_load(int i)
+{
+    uint32_t *pix = NULL;
+    int w = 0, h = 0;
+    free(g_sh_full); g_sh_full = NULL;
+    g_sh_ferr = shots_decode(i, &pix, &w, &h, NULL);
+    if (g_sh_ferr) return;
+    g_sh_full = (uint32_t *)malloc((size_t)HR_W * HR_H * 4);
+    if (!g_sh_full) { free(pix); g_sh_ferr = "Sin memoria"; return; }
+    sh_box_fit(pix, w, h, HR_W, HR_H, g_sh_full, HR_W, &g_sh_fw, &g_sh_fh);
+    free(pix);
+}
+
+static void hr_shots_full_draw(int sel)
+{
+    char t[120], nm[64];
+    int y, px, py;
+    hr_init();
+    memset(g_hr, 0, sizeof g_hr);
+    g_hr_on = 1;
+    if (g_sh_full) {
+        px = (HR_W - g_sh_fw) / 2; py = (HR_H - g_sh_fh) / 2;
+        for (y = 0; y < g_sh_fh; y++) memcpy(&g_hr[(py + y) * HR_W + px], &g_sh_full[(size_t)y * HR_W], (size_t)g_sh_fw * 4);
+    } else {
+        hr_textc(640, 340, "NO PUDE MOSTRARLA", FS_L, HC_AMBER);
+        if (g_sh_ferr) hr_textc(640, 384, g_sh_ferr, FS_M, HC_DIM);
+    }
+    hr_rect(0, 650, HR_W, HR_H, 0xFF000000u, 150);              /* franja para los botones */
+    hr_rect(0, 0, HR_W, 48, 0xFF000000u, 150);
+    sh_title(nm, sizeof nm, g_sh_names[sel]);
+    snprintf(t, sizeof t, "%d / %d   %s%s   (%d marcadas)", sel + 1, g_sh_n, nm, g_sh_mark[sel] ? "   [MARCADA]" : "", sh_nmarks());
+    hr_textc(640, 32, t, FS_S, HC_WHITE);
+    hr_shots_btns(1);
+}
+
+/* dibujo viejo (sin la interfaz de 1280x720): solo la lista, sin vista previa */
+static void ui_shots_old(int sel, int confirm, int msg, const char *m1, const char *m2)
+{
+    char line[64], nm[40];
+    ui_clear();
+    ui_center(20, "CAPTURAS", 2, 0xFFFFD040);
+    if (msg) {
+        ui_center(90, m1, 1, 0xFFFFFFFF);
+        if (m2 && m2[0]) ui_center(106, m2, 1, 0xFFC0C0FF);
+        ui_center(200, "X: ACEPTAR", 1, 0xFF8080A0);
+    } else if (g_sh_n == 0) {
+        ui_center(90, "TODAVIA NO HAY CAPTURAS", 1, 0xFFFFFFFF);
+        ui_center(106, "L2 EN PARTIDA PARA TOMAR UNA", 1, 0xFFC0C0FF);
+        ui_center(214, "O: VOLVER", 1, 0xFF8080A0);
+    } else {
+        snprintf(line, sizeof line, "%d / %d   %d MARCADAS", sel + 1, g_sh_n, sh_nmarks());
+        ui_center(60, line, 1, 0xFF8080A0);
+        sh_title(nm, sizeof nm, g_sh_names[sel]);
+        ui_center(90, nm, 1, 0xFFFFFFFF);
+        if (g_sh_mark[sel]) ui_center(76, "MARCADA", 1, 0xFF80FF80);
+        if (confirm) {
+            if (g_sh_deln > 1) { snprintf(line, sizeof line, "BORRAR LAS %d MARCADAS?", g_sh_deln); ui_center(130, line, 1, 0xFFFFD040); }
+            else ui_center(130, "BORRAR ESTA CAPTURA?", 1, 0xFFFFD040);
+            ui_center(200, "X: SI, BORRAR   O: NO", 1, 0xFF8080A0);
+        } else {
+            ui_center(186, "ARRIBA/ABAJO: OTRA   R1: MARCAR", 1, 0xFF8080A0);
+            ui_center(200, "CUADRADO: BORRAR  TRIANGULO: USB", 1, 0xFF8080A0);
+            ui_center(214, "O: VOLVER", 1, 0xFF8080A0);
+        }
+    }
+    present();
+}
+
+/* prepara el borrado: las marcadas, o la actual si no hay ninguna. Devuelve el nombre a mostrar. */
+static const char *sh_ask_delete(int sel)
+{
+    int i, nm = sh_nmarks();
+    g_sh_deln = nm > 0 ? nm : 1;
+    if (nm > 0) for (i = 0; i < g_sh_n; i++) if (g_sh_mark[i]) return g_sh_names[i];
+    return g_sh_names[sel];
+}
+
+static void ui_shots_hr(void)
+{
+    enum { VIS = 8 };
+    int sel, top = 0, last_sel = -1, hold = 0, full = 0, confirm = 0, msg = 0;
+    char m1[96] = "", m2[96] = "";
+    const char *dname = "";
+    g_stage = "capturas";
+    shots_scan();
+    sel = g_sh_n > 0 ? g_sh_n - 1 : 0;                         /* empieza en la ultima (la mas nueva de la lista) */
+    g_sh_state = 0;
+    ui_prime();
+    while (g_running) {
+        uint16_t e;
+        int hr = hr_usable();
+        pump();
+        e = ui_edges();
+        if (!hr && full) { full = 0; free(g_sh_full); g_sh_full = NULL; }
+        if (msg) {
+            if (e & (UI_OK | UI_CANCEL | UI_START)) msg = 0;
+        } else if (confirm) {
+            if (e & UI_OK) {
+                char path[420];
+                int i, bad = 0, only = sh_nmarks() > 0;
+                for (i = 0; i < g_sh_n; i++) {
+                    if (only ? !g_sh_mark[i] : i != sel) continue;
+                    snprintf(path, sizeof path, "%s/screenshots/%s", g_dir, g_sh_names[i]);
+                    if (remove(path) == 0) logf_("capturas: borrada %s", path);
+                    else { bad++; logf_("AVISO: capturas: no pude borrar %s (errno=%d)", path, errno); }
+                }
+                shots_scan();                                  /* tambien quita las marcas */
+                if (sel >= g_sh_n) sel = g_sh_n - 1;
+                if (sel < 0) sel = 0;
+                last_sel = -1;
+                if (g_sh_n == 0) { full = 0; free(g_sh_full); g_sh_full = NULL; }
+                else if (full) shots_full_load(sel);
+                if (bad) { snprintf(m1, sizeof m1, "NO PUDE BORRAR %d CAPTURA%s", bad, bad == 1 ? "" : "S"); m2[0] = 0; msg = 1; }
+                confirm = 0;
+            } else if (e & UI_CANCEL) confirm = 0;
+        } else if (full) {
+            if (e & UI_CANCEL) { full = 0; free(g_sh_full); g_sh_full = NULL; last_sel = -1; }   /* al volver se carga la vista previa */
+            else if (e & (UI_LEFT | UI_RIGHT | UI_UP | UI_DOWN)) {
+                sel = (e & (UI_RIGHT | UI_DOWN)) ? (sel + 1) % g_sh_n : (sel + g_sh_n - 1) % g_sh_n;
+                shots_full_load(sel);
+            } else if (e & UI_R1) g_sh_mark[sel] = !g_sh_mark[sel];
+            else if (e & UI_SQUARE) { dname = sh_ask_delete(sel); confirm = 1; }
+            else if (e & UI_TRI) { shots_to_usb(m1, m2, sizeof m1); msg = 1; ui_prime(); }
+        } else {
+            if (e & UI_CANCEL) break;
+            if (g_sh_n > 0) {
+                if (e & UI_UP)    sel = (sel + g_sh_n - 1) % g_sh_n;
+                if (e & UI_DOWN)  sel = (sel + 1) % g_sh_n;
+                if (e & UI_LEFT)  sel = sel - VIS < 0 ? 0 : sel - VIS;
+                if (e & UI_RIGHT) sel = sel + VIS >= g_sh_n ? g_sh_n - 1 : sel + VIS;
+                if ((e & (UI_OK | UI_START)) && hr) { full = 1; shots_full_load(sel); }
+                else if (e & UI_R1) g_sh_mark[sel] = !g_sh_mark[sel];
+                else if (e & UI_SQUARE) { dname = sh_ask_delete(sel); confirm = 1; }
+                else if (e & UI_TRI) { shots_to_usb(m1, m2, sizeof m1); msg = 1; ui_prime(); }
+            } else if (e & (UI_OK | UI_START)) break;
+        }
+        if (g_sh_n > 0) {
+            if (sel < top) top = sel;
+            if (sel >= top + VIS) top = sel - VIS + 1;
+            if (top > 0 && top + VIS > g_sh_n) top = g_sh_n > VIS ? g_sh_n - VIS : 0;
+            if (sel != last_sel) { last_sel = sel; hold = 0; g_sh_state = 0; }
+            else if (hold < 1000) hold++;
+            if (hold == 10 && !full && hr) shots_preview(sel);    /* la vista previa se carga cuando el cursor se queda quieto */
+        }
+        if (!hr) ui_shots_old(sel, confirm, msg, m1, m2);
+        else {
+            g_sh_nobtn = confirm || msg;
+            if (full && g_sh_n > 0) hr_shots_full_draw(sel); else hr_shots_draw(sel, top, VIS);
+            g_sh_nobtn = 0;
+            if (confirm) hr_shots_popup(1, dname, NULL);
+            else if (msg) hr_shots_popup(2, m1, m2);
+            present();
+        }
+#ifdef NESNET_HOST
+        sleep_ms(16);
+#endif
+    }
+    free(g_sh_full); g_sh_full = NULL;
+}
+
 static void ui_options(void)
 {
-    enum { N_OPT = 6 };            /* PANTALLA, MANDOS, SONIDO, INFO DE RED, AJUSTE DE IMAGEN, FPS (se prende y apaga en su cuadro) */
-    static const char *const lab[N_OPT] = { "PANTALLA", "MANDOS", "SONIDO", "INFO DE RED", "AJUSTE DE IMAGEN", "FPS EN PANTALLA" };
-    static const char *const sub[N_OPT] = { "Original, 4:3 o 16:9", "Botones de los 4 mandos", "Volumen", "En partida", "Centrar y tamaño", "" };
-    static const int ic[N_OPT] = { 6, 7, 8, 9, 10, -3 };
+    enum { N_OPT = 7 };            /* PANTALLA, MANDOS, SONIDO, INFO DE RED, AJUSTE DE IMAGEN, FPS (se prende y apaga en su cuadro), CAPTURAS */
+    static const char *const lab[N_OPT] = { "PANTALLA", "MANDOS", "SONIDO", "INFO DE RED", "IMAGEN", "EN PANTALLA", "CAPTURAS" };
+    static const char *const sub[N_OPT] = { "Original, 4:3 o 16:9", "Botones de mandos", "Volumen", "En partida", "Centrar y tamaño", "", "Ver, borrar y USB" };
+    static const int ic[N_OPT] = { 6, 7, 8, 9, 10, -3, 11 };
     int sel = 0, i;
     g_stage = "opciones";
     ui_prime();
@@ -12352,10 +13132,11 @@ static void ui_options(void)
         uint16_t e;
         pump();
         e = ui_edges();
-        if (hr_usable()) {         /* cuadros 3 x 2: izquierda/derecha dentro de la fila, arriba/abajo entre filas */
-            if (e & UI_LEFT)  sel = (sel / 3) * 3 + (sel % 3 + 2) % 3;
-            if (e & UI_RIGHT) sel = (sel / 3) * 3 + (sel % 3 + 1) % 3;
-            if (e & (UI_UP | UI_DOWN)) sel = (sel + 3) % N_OPT;
+        if (hr_usable()) {         /* cuadros 4 + 3: izquierda/derecha dentro de la fila, arriba/abajo entre filas */
+            int rs = sel < 4 ? 0 : 4, rn = sel < 4 ? 4 : N_OPT - 4;
+            if (e & UI_LEFT)  sel = rs + (sel - rs + rn - 1) % rn;
+            if (e & UI_RIGHT) sel = rs + (sel - rs + 1) % rn;
+            if (e & (UI_UP | UI_DOWN)) { sel = sel < 4 ? sel + 4 : sel - 4; if (sel >= N_OPT) sel = N_OPT - 1; }
         } else {
             if (e & UI_UP)   sel = (sel + N_OPT - 1) % N_OPT;
             if (e & UI_DOWN) sel = (sel + 1) % N_OPT;
@@ -12367,14 +13148,17 @@ static void ui_options(void)
             else if (sel == 2) { ui_opt_sound(); ui_prime(); g_stage = "opciones"; }
             else if (sel == 3) { ui_opt_netinfo(); ui_prime(); g_stage = "opciones"; }
             else if (sel == 4) { ui_opt_image(); ui_prime(); g_stage = "opciones"; }
+            else if (sel == 6) { ui_shots_hr(); ui_prime(); g_stage = "opciones"; }
             else { g_showfps = !g_showfps; opts_save(); }
         }
         if (hr_usable()) {
             static const HHint hh[2] = { { "X", "ENTRAR", HC_BX }, { "O", "VOLVER", HC_BO } };
             hr_head("Opciones  ·  se guardan solas");
             for (i = 0; i < N_OPT; i++) {
-                int x0 = 70 + (i % 3) * 390, y0 = 220 + (i / 3) * 205;
-                sm_draw_tile(x0, y0, x0 + 360, y0 + 178, i == sel, 0, ic[i], lab[i], i == 5 ? (g_showfps ? "SÍ" : "NO") : sub[i], 0);
+                int rr = i / 4, rc = rr == 0 ? 4 : N_OPT - 4, tw = 270, gp = 20;
+                int rowW = rc * tw + (rc - 1) * gp;
+                int x0 = (1280 - rowW) / 2 + (i % 4) * (tw + gp), y0 = 220 + rr * 205;
+                sm_draw_tile(x0, y0, x0 + tw, y0 + 178, i == sel, 0, ic[i], lab[i], i == 5 ? (g_showfps ? "SÍ" : "NO") : sub[i], 0);
             }
             hr_hints(hh, 2);
             present();
@@ -13057,7 +13841,7 @@ static void app_prepare(const char *argv0)
         g_log = fopen(p, "w");
     }
     logf_("BUILD fba2012-1 (nucleo FB Alpha 2012, solo arcade; los mensajes del nucleo van a este log)");
-    logf_("Arcade Station v0.2.5 (nucleo FB Alpha 2012, local y online; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
+    logf_("Arcade Station v0.2.6 (capturas en PNG comprimido guardadas en segundo plano, visor en OPCIONES > CAPTURAS con marcar, borrar y copiar al USB; nucleo FB Alpha 2012, local y online; 1 a 4 mandos segun el juego; lienzo 320x240; render por CPU; base Katari v0.1.4 / NesNet v1.9.9) - dir=%s", g_dir);
     { char fd[300]; snprintf(fd, sizeof fd, "%s/fbneo", g_dir); mkdir(fd, 0777); }   /* Arcade Station: carpeta de FBNeo (muestras, nvram, hiscore) */
     cfg_load();
     logf_("config: res=%d render=%s zoom=%d audio=%s", g_cfg.res, g_cfg.render ? "cpu" : "gpu", g_cfg.zoom, g_cfg.audio ? "on" : "off");
